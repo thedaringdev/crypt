@@ -28,6 +28,8 @@ pub struct ExtraState {
     /// Pending host-side escape-hatch opens (escape_open.blood).
     open_html: Option<EscHtml> = .None
     open_path: str = ""
+    /// The Gmail account whose mail to download `PaletteMode.Backfill` chooses (backfill.blood).
+    backfill: str = ""
 }
 
 /// Actions dispatched through `Act.Extra`.
@@ -51,6 +53,9 @@ pub enum ExtraAct {
     GoSnippets
     GoOther
     GoLabels
+    /// Choose how much of a Gmail account's mail is downloaded (backfill.blood).
+    BackfillAsk { account: str }
+    BackfillSet { account: str, after_ms: u64, before_ms: u64, label: str }
 }
 
 /// Wire requests dispatched through `ReqKind.Extra`.
@@ -58,6 +63,7 @@ pub enum ExtraAct {
 pub enum ExtraAsk {
     MarkAllRead { scope: str, tab: str, ticket: u64 }
     RemoveAccount { account: str, label: str }
+    Backfill { account: str, after_ms: u64, before_ms: u64, label: str }
 }
 
 /// Unread threshold above which "Mark all as read" asks for confirmation first.
@@ -376,6 +382,11 @@ fn te_filter_toggle(mut s: Shell, token: str) {
 
 pub fn extra_prefs_account(s: Shell, k: Look, a: Account, mut v: ui.slab.View<Act>) {
     let label = if a.name != "" { a.name.clone() } else if a.address != "" { a.address.clone() } else { a.id.clone() }
+    if a.google {
+        let now = bkf_label(a.backfill_after_ms, a.backfill_before_ms, s.clock.offset_s)
+        setup_link(s, k, "backfill", "Sync period…", "Change how far back ${label} syncs. Now: ${now}",
+            Act.Extra { act: .BackfillAsk { account: a.id.clone() } }, mut v)
+    }
     setup_link(s, k, "remove", "Remove…", "Remove ${label}",
         Act.Extra { act: .RemoveAsk { account: a.id.clone() } }, mut v)
 }
@@ -689,6 +700,7 @@ pub fn extra_allows_shelf(act: Act) -> bool {
             || what is .GoReminders || what is .GoAgenda || what is .GoFiles
             || what is .GoSnippets || what is .GoOther || what is .GoLabels
             || what is .RemoveAsk { .. } || what is .RemoveRun { .. }
+            || what is .BackfillAsk { .. } || what is .BackfillSet { .. }
     }
     false
 }
@@ -844,6 +856,7 @@ pub fn extra_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hit
         }
         esc_commands(s, query, mut table, mut hits)
     }
+    backfill_commands(s, query, mut table, mut hits)
     if !s.draft.open {
         for a in s.dir.accounts {
             let label = if a.name != "" { a.name.clone() } else { a.address.clone() }
@@ -900,6 +913,12 @@ pub fn extra_reduce(mut s: Shell, act: ExtraAct) -> ui.Cmd<Act> {
         }
         .GoOther => te_go_other(mut s)
         .GoLabels => te_go_labels(mut s)
+        .BackfillAsk { account } => backfill_ask(mut s, account)
+        .BackfillSet { account, after_ms, before_ms, label } => {
+            if !s.draft.open && account != "" {
+                request(mut s, .Extra { ask: .Backfill { account: account.clone(), after_ms, before_ms, label: label.clone() } })
+            }
+        }
     }
     ui.Cmd<Act>.None
 }
@@ -914,6 +933,11 @@ pub fn extra_command(s: Shell, ask: ExtraAsk) -> str {
             }
         }
         .RemoveAccount { account, .. } => "{\"Remove\":${std.json.encode(account)}}"
+        .Backfill { account, after_ms, before_ms, .. } => {
+            let after = if after_ms == 0 { "null" } else { "${after_ms}" }
+            let before = if before_ms == 0 { "null" } else { "${before_ms}" }
+            "{\"SetBackfill\":{\"account\":${std.json.encode(account)},\"after_ms\":${after},\"before_ms\":${before}}}"
+        }
     }
 }
 
@@ -925,6 +949,7 @@ pub fn extra_answer(mut s: Shell, ask: ExtraAsk, tag: str, data: std.json.Value)
             te_remove_answer(mut s, account, label)
             true
         }
+        .Backfill { account, after_ms, before_ms, label } => backfill_answer(mut s, account, after_ms, before_ms, label, tag)
     }
 }
 
@@ -938,6 +963,10 @@ pub fn extra_failed(mut s: Shell, ask: ExtraAsk, name: str, err: std.json.Value)
         .RemoveAccount { .. } => {
             if name == "Invalid" { return "This account was already removed." }
             "Couldn’t remove this account."
+        }
+        .Backfill { .. } => {
+            if name == "Offline" { return "Sign in to this account to change how far back it syncs." }
+            "Couldn’t change how far back this account syncs."
         }
     }
 }

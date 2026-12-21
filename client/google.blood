@@ -7,6 +7,9 @@ pub struct GoogleSignIn {
     address: str
     account: str
     client: provider.ConsentClient
+    /// How far back a new account's mail is downloaded (UTC ms; 0 open on that side).
+    after_ms: u64 = 0
+    before_ms: u64 = 0
 }
 
 fn google_client(raw: [u8]) -> Option<provider.ConsentClient> {
@@ -116,17 +119,34 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
         window_ticket: entry.ticket, kind: "gmail", account: account.clone(), address: address.clone(), host: server.clone(), port: 443,
         username: address.clone(), secret: grant.bearer(), oauth: true, folder: "INBOX",
         smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
-        send: true, write: true
+        send: true, write: true,
+        backfill_after_ms: if entry.account == "" { entry.after_ms } else { 0 },
+        backfill_before_ms: if entry.account == "" { entry.before_ms } else { 0 },
+        // One small page while the person waits; the background pull, paced to the quota,
+        // reads the rest once the account is saved.
+        page_size: 25, stop_after_mail: true
     }
     // exchange_mail verifies the Gmail profile before registering this login.
     // The existing session remains usable on a refusal or failed pull.
+    // The cause is also written to the sync log (sync_trace.blood), where `pull.error` holds
+    // the failing call's status, reason and the quota spent before it.
+    let spent: u64 = 0
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        let got = transfer_mail(mut db, login, true)?
+        spent = got.units
+        gt_connect(mut db, account, "Configured", "pages ${got.pages} stored ${got.stored} units ${got.units}")
     } catch {
-        provider.ProviderError.Authorization => return google_error("Identity")
-        provider.ProviderError.Tls => return google_error("Tls")
-        sqlite.SqliteError { .. } => return google_error("Storage")
-        _ => return google_error("Offline")
+        provider.ProviderError.Authorization => { gt_connect(mut db, account, "Identity", "Authorization"); return google_error("Identity") }
+        provider.ProviderError.Tls => { gt_connect(mut db, account, "Tls", "Tls"); return google_error("Tls") }
+        sqlite.SqliteError { .. } => { gt_connect(mut db, account, "Storage", "SqliteError"); return google_error("Storage") }
+        provider.ProviderError.Provider(f) => {
+            let status = if f.status is .Some(code) { " ${code}" } else { "" }
+            gt_connect(mut db, account, "Offline", "Provider ${gt_kind(f.kind)}${status} ${f.reason}")
+            return google_error("Offline")
+        }
+        provider.ProviderError.Offline => { gt_connect(mut db, account, "Offline", "Offline"); return google_error("Offline") }
+        post.Fault { .. } => { gt_connect(mut db, account, "Offline", "Fault"); return google_error("Offline") }
+        _ => { gt_connect(mut db, account, "Offline", "Other"); return google_error("Offline") }
     }
     if profile_dir != "" {
         let stored = StoredSecret {
@@ -140,7 +160,21 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
             let _ = kc_meta_put(mut db, stored, address, "", wall_ms()) catch { _ => () }
         }
     }
+    login.page_size = 0
+    login.stop_after_mail = false
     if slot == logins.len() { logins.push(move login) } else { logins[slot] = move login }
     let sending = account.clone()
-    "{\"ok\":\"Configured\",\"google\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}}"
+    "{\"ok\":\"Configured\",\"google\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)},\"units\":${spent}}"
+}
+
+/// After adding a Google account: what its first page spent counts against the minute that
+/// follows, and the paced background pull reads the rest at once.
+fn google_connected(mut sched: AutoSync, answer: str, now_ms: u64) {
+    let reply = json_value(answer)
+    let account = word(reply, "reading")
+    if word(reply, "ok") != "Configured" || account == "" { return }
+    pace_spend(mut sched, account, now_ms, wire_num(reply, "units"))
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].failures = 0
+    sched.paces[idx].next_sync_ms = now_ms
 }

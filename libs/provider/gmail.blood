@@ -23,6 +23,21 @@ pub fn GmailCall.name(c: GmailCall) -> str {
     }
 }
 
+/// Google's quota units for one call (the per-method table, docs/engine.md): an estimate for
+/// diagnostics, never a budget.
+pub fn GmailCall.units(c: GmailCall) -> u64 {
+    match c {
+        .Raw(_) => 60,
+        .Minimal(_) | .Metadata(_) | .QuotaRead(_) | .DraftGet(_) => 20,
+        .List { .. } | .QuotaNewest | .Modify { .. } | .Trash(_) | .Untrash(_) | .DraftList(_) => 5,
+        .History { .. } => 2,
+        .Send { .. } => 100,
+        .BatchModify { .. } => 50,
+        .DraftCreate { .. } | .DraftUpdate { .. } | .DraftDelete(_) => 10,
+        .Profile | .SendAs | .Labels | .InboxCounts => 1,
+    }
+}
+
 pub fn GmailCall.is_write(c: GmailCall) -> bool {
     match c {
         .Send { .. } | .Modify { .. } | .BatchModify { .. } | .Trash(_) | .Untrash(_) => true,
@@ -686,14 +701,27 @@ pub fn gmail_mutation(ids: Vec<str>, mutation: Mutation) -> GmailCall fails { Pr
     }
 }
 
+/// The `q` of an inventory listing bounded by `b`; "" lists the whole mailbox. A bound with an
+/// end also lists everything since it was chosen, so new mail stays in the inventory.
+pub fn gmail_backfill_query(b: GmailBackfill) -> str {
+    if b.after_s == 0 && b.before_s == 0 { return "" }
+    if b.before_s == 0 { return "after:${b.after_s}" }
+    let range = if b.after_s == 0 { "before:${b.before_s}" } else { "after:${b.after_s} before:${b.before_s}" }
+    if b.since_s == 0 { return range }
+    "(${range}) OR after:${b.since_s}"
+}
+
 // Keep the pre-listing high-water mark across every page, even though messages.list does
 // not send it. In a history walk the start likewise stays fixed until the final response.
+// `query` bounds only the listing: a page token is good for the query it was issued under,
+// so whoever changes the bound restarts the listing (post `SetBackfill`).
 struct GmailcPull {
     call: GmailCall
     base: str = ""
 }
 
-fn gmailc_pull(progress: str, page_size: u32) -> GmailcPull fails { ProviderError } {
+fn gmailc_pull(progress: str, page_size: u32, query: str) -> GmailcPull fails { ProviderError } {
+    if !gmailc_page(query) { fail .Protocol }
     if progress == "" { return GmailcPull { call: .Profile } }
     let listing: bool = progress.starts_with("list:")
     let base: str = ""
@@ -709,20 +737,20 @@ fn gmailc_pull(progress: str, page_size: u32) -> GmailcPull fails { ProviderErro
     }
     if !gmailc_digits(base) || !gmailc_page(page) { fail .InvalidCheckpoint }
     let call: GmailCall = if listing {
-        .List { label: "", query: "", page, max: page_size, spam_trash: true }
+        .List { label: "", query: query.clone(), page, max: page_size, spam_trash: true }
     } else {
         .History { start: base.clone(), page, max: 500 }
     }
     GmailcPull { call, base }
 }
 
-pub fn gmail_pull_call(progress: str, page_size: u32) -> GmailCall fails { ProviderError } {
-    let step: GmailcPull = gmailc_pull(progress, page_size)?
+pub fn gmail_pull_call(progress: str, page_size: u32, query: str) -> GmailCall fails { ProviderError } {
+    let step: GmailcPull = gmailc_pull(progress, page_size, query)?
     step.call
 }
 
 pub fn gmail_pull_page(progress: str, reply: http.FetchReply) -> ChangePage fails { ProviderError } {
-    let step: GmailcPull = gmailc_pull(progress, 500)?
+    let step: GmailcPull = gmailc_pull(progress, 500, "")?
     match step.call {
         .Profile => {
             let profile: GmailProfile = gmail_profile(reply)?

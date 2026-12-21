@@ -306,7 +306,7 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
 
 priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Sleep } {
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -340,7 +340,7 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
 /// when opening a local writable profile, and executes `task`.
 priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, move task: CtlTask) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
     if demo && profile.len() == 0 {
         return ctl_run_session(.Local { path: ":memory:", demo: true }, read_only, move task)
     }
@@ -769,13 +769,13 @@ priv const CTL_CONTACTS_USAGE: str = "usage: inboxctl [--profile PATH] contacts 
 
 priv fn ctl_contacts_cmd(profile: str, json: str, must_exist: bool) -> u8
     needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
     ctl_exec(profile, false, false, must_exist, .Cmd { json: json.clone(), mode: .Json })
 }
 
 priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
     needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
         ctl_println(CTL_CONTACTS_USAGE)
         return 0
@@ -1133,7 +1133,7 @@ priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys
 
 priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
     if args.len() == 0 {
         return ctl_err("usage: inboxctl mail act | draft-list | draft-show | outgoing-list | undo | undo-send")
     }

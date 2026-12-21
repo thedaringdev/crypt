@@ -1,0 +1,20 @@
+namespace post
+
+test "the sync log keeps its newest rows and lists them newest first" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        sync_log_add(mut db, "gmail:a", "pull.page", "{\"page\":1}", 10)?
+        sync_log_add(mut db, "gmail:b", "pull.page", "{\"page\":1}", 11)?
+        sync_log_add(mut db, "gmail:a", "pull.error", "{\"status\":403,\"reason\":\"rateLimitExceeded\"}", 12)?
+        let all = run(mut db, "{\"SyncLog\":{\"limit\":10}}", 20)?
+        assert all.starts_with("{\"ok\":{\"SyncLog\":[{\"at_ms\":12,\"account\":\"gmail:a\",\"event\":\"pull.error\",\"detail\":{\"status\":403")
+        let one = run(mut db, "{\"SyncLog\":{\"account\":\"gmail:b\"}}", 20)?
+        assert one.contains("gmail:b") && !one.contains("gmail:a")
+        assert run(mut db, "{\"SyncLog\":{\"limit\":0}}", 20)?.starts_with("{\"err\"")
+        for i in 0u64..2005u64 { sync_log_add(mut db, "gmail:a", "pull.page", "{}", 100 + i)? }
+        assert get_int(mut db, "SELECT count(*) FROM sync_log", [])? == 2000
+        assert get_int(mut db, "SELECT min(at_ms) FROM sync_log", [])? == 105
+    }
+}

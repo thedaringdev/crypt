@@ -799,6 +799,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         out.field_bool("google_built_in", false)
         out.field_null("microsoft_registration")
         if a.server.len() > 0 { out.field_text("server", a.server) } else { out.field_null("server") }
+        bf_directory(mut db, a.id, mut out)?
         out.field_null("client_adoption")
         out.field_null("old_grant")
 

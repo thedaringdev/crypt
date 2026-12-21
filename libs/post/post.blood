@@ -45,6 +45,7 @@ priv fn writes(name: str) -> bool {
         || name == "AllowImages" || name == "ForbidImages" || name == "SetAutoImages"
         || name == "Unsubscribe" || name == "SetAutoArchiveSignin" || name == "SweepExpiredSignin"
         || name == "RenameAccount"
+        || name == "SetBackfill"
         || name == "SetImapIdentity"
         || name == "NoteIdentityCheck"
         || name == "SetMailboxRole" || name == "ConfigureImapWrites"
@@ -166,6 +167,8 @@ priv fn route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, m
     else if name == "RemoveSenderAlias" { sender_alias_remove(mut db, args, mut out)? }
     else if name == "RenameAccount" { in_rename_account(mut db, args, now_ms, mut out)? }
     else if name == "Remove" { in_remove(mut db, args, now_ms, mut out)? }
+    else if name == "SetBackfill" { bf_set_backfill(mut db, args, now_ms, mut out)? }
+    else if name == "SyncLog" { sl_list(mut db, args, mut out)? }
     else if name == "Reader" { rd_reader(mut db, args, now_ms, mut out)? }
     else if name == "ReaderWithBodies" { rd_reader_with_bodies(mut db, args, now_ms, mut out)? }
     else if name == "ReaderTail" { rd_reader_tail(mut db, args, now_ms, mut out)? }

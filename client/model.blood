@@ -118,6 +118,10 @@ pub struct MailList {
 @derive(Clone)
 pub struct Account {
     google: bool = false
+    /// Gmail: how far back its mail is downloaded (UTC ms, 0 open on that side; both 0 is the
+    /// whole mailbox), as the person chose it (backfill.blood).
+    backfill_after_ms: u64 = 0
+    backfill_before_ms: u64 = 0
     skipped: u64 = 0
     trouble: str = ""
     imap: bool = false
@@ -494,7 +498,7 @@ pub struct Search {
 /// `SearchTips`: the menu as the list of what search's field reads, an example a row
 /// (search_tips.blood).
 @derive(Copy, Eq)
-pub enum PaletteMode { Commands, PhotoSenders, MailboxChanges, ReadFolder, ImapFolders, ImapSender, NameAccount, FromDraft, FromDefault, SenderAliases, TaskList, TaskTitle, TaskDate, TaskActions, Drafts, Labels, Moves, LabelPick, LabelName, LabelSure, Outbox, OutboxItem, OutboxWhen, OutboxSure, OutboxRelease, CheckFrom, CheckTo, CheckSure, Messages, Saved, SavedName, Screening, Rules, Quiet, LaterWhen, LaterList, LaterActions, Agenda, Snippet, Unattached, Space, Ask, Brief, Shortcuts, ShortcutKey, Tabs, Suggest, Follow, LinksCopy, LinksOpen, SignInApps, SignInApp, SignInAppName, SignInAppSure, GoToDate, SearchTips, FollowDraft, ExtraConfirm, ExtraLabels }
+pub enum PaletteMode { Commands, PhotoSenders, MailboxChanges, ReadFolder, ImapFolders, ImapSender, NameAccount, FromDraft, FromDefault, SenderAliases, TaskList, TaskTitle, TaskDate, TaskActions, Drafts, Labels, Moves, LabelPick, LabelName, LabelSure, Outbox, OutboxItem, OutboxWhen, OutboxSure, OutboxRelease, CheckFrom, CheckTo, CheckSure, Messages, Saved, SavedName, Screening, Rules, Quiet, LaterWhen, LaterList, LaterActions, Agenda, Snippet, Unattached, Space, Ask, Brief, Shortcuts, ShortcutKey, Tabs, Suggest, Follow, LinksCopy, LinksOpen, SignInApps, SignInApp, SignInAppName, SignInAppSure, GoToDate, SearchTips, FollowDraft, ExtraConfirm, ExtraLabels, Backfill }
 
 /// One row of the command menu: its words, its keys as keycaps ("E", "⇧ U", "⌘ K") and what it does.
 @derive(Clone)
@@ -1287,6 +1291,8 @@ pub enum Act {
 
     // Adding an account (setup.blood).
     GoogleMode
+    /// How much of a new Gmail account's mail is downloaded (google_form.blood).
+    GoogleRange { choice: BackfillChoice }
     MicrosoftMode
     MicrosoftEdit { change: ui.FieldChange }
     SetupOpen

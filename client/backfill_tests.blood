@@ -1,0 +1,68 @@
+namespace crypt
+
+// Pure: dates are read as of a fixed moment, in UTC and five hours west of it.
+
+// 21 December 2026, 17:00 UTC.
+const BKT_NOW: u64 = 1_797_872_400_000
+const BKT_DAY: u64 = 86_400_000
+
+fn bkt_utc(year: i64, month: u64, day: u64) -> u64 { (wn_days_from_civil(year, month, day) * 86400 * 1000).to_u64() }
+
+test "presets reach back whole calendar months to local midnight" {
+    assert bkf_months_back(BKT_NOW, 0, 6) == bkt_utc(2026, 6, 21)
+    assert bkf_months_back(BKT_NOW, 0, 12) == bkt_utc(2025, 12, 21)
+    // Five hours west: local midnight is 05:00 UTC.
+    assert bkf_months_back(BKT_NOW, -18000, 6) == bkt_utc(2026, 6, 21) + 5 * 3_600_000
+    // 31 August, six months back, is the last day of February.
+    let aug31 = bkt_utc(2026, 8, 31) + 12 * 3_600_000
+    assert bkf_months_back(aug31, 0, 6) == bkt_utc(2026, 2, 28)
+    assert bkf_preset(.Half, BKT_NOW, 0).after_ms == bkt_utc(2026, 6, 21)
+    assert bkf_preset(.Quarter, BKT_NOW, 0).after_ms == bkt_utc(2026, 9, 21)
+    assert bkf_preset(.Year, BKT_NOW, 0).label == "Last year"
+    assert bkf_preset(.All, BKT_NOW, 0).after_ms == 0
+}
+
+test "a typed date is everything since its first day" {
+    let .Pick { pick } = bkf_read("March 2024", BKT_NOW, 0) else { assert false; return }
+    assert pick.after_ms == bkt_utc(2024, 3, 1) && pick.before_ms == 0
+    assert pick.label == "Since March 2024"
+    let .Pick { pick: day } = bkf_read("2024-03-14", BKT_NOW, 0) else { assert false; return }
+    assert day.after_ms == bkt_utc(2024, 3, 14)
+    let .Pick { pick: year } = bkf_read("2020", BKT_NOW, 0) else { assert false; return }
+    assert year.after_ms == bkt_utc(2020, 1, 1)
+}
+
+test "a typed range runs from its first date's first day through its last's last" {
+    let .Pick { pick } = bkf_read("Jan 2024 to Jun 2024", BKT_NOW, 0) else { assert false; return }
+    assert pick.after_ms == bkt_utc(2024, 1, 1) && pick.before_ms == bkt_utc(2024, 7, 1)
+    assert bkf_label(pick.after_ms, pick.before_ms, 0) == "1 Jan 2024 to 30 Jun 2024"
+    assert bkf_phrase(pick.after_ms, pick.before_ms, 0) == "from 1 Jan 2024 to 30 Jun 2024"
+    let .Pick { pick: dashed } = bkf_read("2024-01-01 – 2024-06-30", BKT_NOW, 0) else { assert false; return }
+    assert dashed.after_ms == pick.after_ms && dashed.before_ms == pick.before_ms
+    // An end that is not over yet leaves the range open.
+    let .Pick { pick: open } = bkf_read("2025 to 2026", BKT_NOW, 0) else { assert false; return }
+    assert open.after_ms == bkt_utc(2025, 1, 1) && open.before_ms == 0
+}
+
+test "what is no range says why, and what may become one waits" {
+    assert bkf_read("", BKT_NOW, 0) is .Partial
+    assert bkf_read("Mar", BKT_NOW, 0) is .Partial
+    assert bkf_read("2024 to", BKT_NOW, 0) is .Partial
+    assert bkf_read("2030", BKT_NOW, 0) is .Unknown { .. }
+    assert bkf_read("June 2024 to Jan 2024", BKT_NOW, 0) is .Unknown { .. }
+    assert bkf_read("yesterday", BKT_NOW, 0) is .Unknown { .. }
+}
+
+test "bounds are said plainly" {
+    assert bkf_label(0, 0, 0) == "All mail"
+    assert bkf_label(bkt_utc(2026, 6, 21), 0, 0) == "Since 21 Jun 2026"
+    assert bkf_label(0, bkt_utc(2020, 1, 1), 0) == "Up to 31 Dec 2019"
+    assert bkf_phrase(bkt_utc(2026, 6, 21), 0, 0) == "since 21 Jun 2026"
+    assert bkf_phrase(0, 0, 0) == "all mail"
+}
+
+test "SetBackfill names the account and leaves an open side null" {
+    let s = Shell {}
+    let cmd = extra_command(s, .Backfill { account: "gmail:a", after_ms: 1700000000000, before_ms: 0, label: "x" })
+    assert cmd == "{\"SetBackfill\":{\"account\":\"gmail:a\",\"after_ms\":1700000000000,\"before_ms\":null}}"
+}

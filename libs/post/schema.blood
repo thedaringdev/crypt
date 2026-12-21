@@ -560,6 +560,8 @@ pub fn init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteE
     init_send_check(mut db)?
     init_sent_check(mut db)?
     init_contacts(mut db)?
+    init_backfill(mut db)?
+    init_sync_log(mut db)?
 }
 
 /// The mail schema itself. Each change of schema is one transaction, so a file is never left

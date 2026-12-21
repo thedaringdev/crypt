@@ -1,0 +1,23 @@
+namespace provider
+
+test "the tally counts each call's quota units and the last minute's" {
+    assert GmailCall.Raw("a").units() == 60
+    assert GmailCall.Minimal("a").units() == 20
+    assert GmailCall.List { label: "", query: "", page: "", max: 100, spam_trash: true }.units() == 5
+    assert GmailCall.History { start: "1", page: "", max: 500 }.units() == 2
+    assert GmailCall.Profile.units() == 1
+    let t = GmailTally {}
+    let minute: u64 = 60_000_000_000
+    gmaild_count(mut t, .Profile, 1_000)
+    gmaild_count(mut t, .List { label: "", query: "", page: "", max: 100, spam_trash: true }, 2_000)
+    for _i in 0u64..100u64 { gmaild_count(mut t, .Raw("a"), 3_000) }
+    assert t.calls == 102 && t.raw == 100 && t.lists == 1 && t.other == 1
+    // One page of 100 raw reads is Gmail's whole per-user minute: 6,000 units.
+    assert t.units == 6_006
+    assert t.last_minute(3_000) == 6_006
+    assert t.last_call == "messages.get"
+    // Past a minute the early calls leave the window but stay in the total.
+    gmaild_count(mut t, .History { start: "1", page: "", max: 500 }, 2_500 + minute)
+    assert t.last_minute(2_500 + minute) == 6_002
+    assert t.units == 6_008
+}

@@ -42,6 +42,10 @@ pub enum ActivePull {
         result: Transfer
         fetched: u64
         has_more: bool
+        /// The account's backfill bounds its inventory (pull.blood `google_outside`).
+        bounded: bool
+        /// Where this pull is, for the sync log (sync_trace.blood).
+        run: GtRun
     }
 }
 
@@ -100,7 +104,7 @@ pub fn active_pull_conflicts(active: ActivePull, work: Work) -> bool {
         | .UploadDraft { .. } | .Import { .. } => true
         .Command { json } => json.contains("\"RemoveAccount\"") || json.contains("\"SignOut\"")
             || json.contains("\"CheckNow\"") || json.contains("\"Sync\"")
-            || json.contains("\"NetworkChanged\"")
+            || json.contains("\"NetworkChanged\"") || json.contains("\"SetBackfill\"")
         _ => false
     }
 }
@@ -205,7 +209,84 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     })
 }
 
-priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
+/// How often a background pull looks for new mail while the inventory is still listed.
+const FRESH_EVERY_MS: u64 = 30_000
+/// History pages read per look (500 records each); more waits for the next look.
+const FRESH_PAGES: u64 = 4
+
+/// While a Gmail account's inventory is listed (hours, on a large mailbox), mail that arrives
+/// after the listing began would wait for its end: history replays from the listing's start
+/// only once the last page is read. So each background pull first reads history since the
+/// listing began (2 units a page) and takes the messages added that this store lacks. They
+/// are stored under the listing's epoch, so its end keeps them. Answers the new keys, newest
+/// first; what goes wrong is skipped until the next look, never failing the listing.
+fn fresh_mail(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, cursor: str,
+              mut sched: AutoSync, now_ms: u64) -> Vec<provider.Change>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    let found: Vec<provider.Change> = []
+    if !cursor.starts_with("list:") { return found }
+    let idx = pace_index(mut sched, login.account)
+    if now_ms < sched.paces[idx].fresh_due_ms { return found }
+    sched.paces[idx].fresh_due_ms = now_ms + FRESH_EVERY_MS
+    let split: u64 = std.text.find_byte_in(cursor, 5, cursor.len(), ':')
+    if split == cursor.len() { return found }
+    let start = if sched.paces[idx].fresh_from != "" { sched.paces[idx].fresh_from.clone() } else { cursor[5..split].clone() }
+    let run = gt_run("fresh", "hist:${start}:")
+    let at = "hist:${start}:"
+    let seen: Map<str, bool> = Map.new()
+    let gone: Map<str, bool> = Map.new()
+    let pages: u64 = 0
+    let latest = ""
+    let failed = ""
+    loop {
+        if pages >= FRESH_PAGES { break }
+        pages += 1
+        pace_spend(mut sched, login.account, now_ms, 2)
+        let got: Result<provider.ChangePage, str> = try {
+            let page = link.pull(login.secret, at, 500, "")?
+            .Ok(move page)
+        } catch {
+            e => { gt_fail(mut db, login.account, run, e, link.tally()); .Err(pull_err_reason(e)) }
+        }
+        let .Ok(page) = move got else { failed = "history unavailable"; break }
+        for ch in page.changes {
+            match ch {
+                .Present { key, thread } => {
+                    if seen.contains(key) { continue }
+                    seen.insert(key.clone(), true)
+                    if post.copy_cid(mut db, login.account, key)? is .Some(_) { continue }
+                    // Already recorded as unreadable: its own retries (`unreadable_due`) read it.
+                    if post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account=?1 AND place='' AND entry=?2",
+                        [.Text(login.account.clone()), .Text(key.clone())])? { continue }
+                    found.push(provider.Change.Present { key: key.clone(), thread: thread.clone() })
+                }
+                // Added then deleted: nothing to read, and no reason to look again.
+                .Removed { key } => gone.insert(key.clone(), true)
+                _ => ()
+            }
+        }
+        match page.end {
+            .Complete(history) => { latest = history.clone(); break }
+            .More(next) => at = next.clone()
+        }
+    }
+    let kept: Vec<provider.Change> = []
+    for ch in found {
+        let .Present { key, .. } = ch else { continue }
+        if !gone.contains(key) { kept.push(ch.clone()) }
+    }
+    found = move kept
+    // Move the start on only once everything up to it is stored: until then a look reads the
+    // same history again and finds what is still missing.
+    if latest != "" && found.len() == 0 { sched.paces[idx].fresh_from = latest.clone() }
+    if found.len() > 0 { sched.paces[idx].fresh_due_ms = now_ms }
+    gt_fresh(mut db, login.account, run, pages, seen.len(), found.len(), if failed != "" { failed } else if latest == "" { "more history" } else { "" }, link.tally())
+    // History lists oldest first; the newest mail is read first.
+    found.reverse()
+    found
+}
+
+priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn, mut sched: AutoSync, now_ms: u64) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
@@ -235,13 +316,25 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
         provider.GmailLink.close(move link)
         return (false, .None)
     }
-    let page = link.pull(login.secret, cursor, 100)?
+    let (query, bounded) = google_backfill(mut db, login.account)?
+    let run = gt_run("background", cursor)
+    run.page = 1
+    let page = try { link.pull(login.secret, cursor, 100, query)? } catch {
+        e => {
+            gt_fail(mut db, login.account, run, e, link.tally())
+            fail e
+        }
+    }
+    gt_page(mut db, login.account, run, page.changes.len(), page.end is .More(_), Transfer {}, link.tally())
+    // New mail first, then the inventory's page.
+    let changes = fresh_mail(mut db, mut link, login, cursor, mut sched, now_ms)?
+    for ch in page.changes { changes.push(ch.clone()) }
     let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
     if cursor == "" { revisit.clear() }
     if !(page.end is .Complete(_)) { revisit.clear() }
     let has_more = page.end is .More(_)
     let end = pull_end(page.end)
-    if page.changes.len() == 0 && revisit.len() == 0 {
+    if changes.len() == 0 && revisit.len() == 0 {
         batch.end = move end
         pull_items(mut db, batch, mut result)?
         post.transfer_options(mut db, login.account, login.send, login.write)?
@@ -251,7 +344,7 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
     }
     (has_more, .Gmail {
         account: login.account.clone(), login: login.clone(), link,
-        batch, size: 0, changes: move page.changes, idx: 0, revisit, ridx: 0, end, result, fetched: 0, has_more,
+        batch, size: 0, changes, idx: 0, revisit, ridx: 0, end, result, fetched: 0, has_more, bounded, run,
     })
 }
 
@@ -270,7 +363,7 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
     let opened: Result<(bool, ActivePull), str> = try {
-        let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
+        let pair = if kind == "gmail" { active_open_gmail(mut db, login, mut sched, now_ms)? } else { active_open_imap(mut db, login)? }
         .Ok(move pair)
     } catch {
         sqlite.SqliteError { kind: k, extended, offset, message } =>
@@ -312,7 +405,7 @@ pub fn active_pull_account(active: ActivePull) -> str {
 /// Execute at most one message-body network fetch (or up to 32 pure-metadata items) on `active`.
 pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: AutoSync,
                         now_ms: u64, rx: std.sync.Channel<Work>, other_due: bool) -> PullStep
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep }
     fails { sqlite.SqliteError } {
     if rx.is_closed() {
         active_pull_flush_and_drop(mut db, mut active)
@@ -478,15 +571,19 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             active_pull_replace(mut active, ActivePull.Imap { account, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched })
             PullStep { committed, done: false }
         }
-        .Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more } => {
+        .Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more, bounded, run } => {
             let committed = false
             let meta: u64 = 0
             let paused = false
             let err_reason: Option<str> = .None
+            // Background pulls keep within Gmail's quota (autosync.blood `pace_wait_ms`): a read
+            // that doesn't fit waits for room, the pull kept open and the change read again.
+            let throttle_ms: u64 = 0
             while err_reason is .None && idx < changes.len() {
                 if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
                 let ch = changes[idx].clone()
                 idx += 1
+                let touched = ch is .Touched { .. }
                 if revisit.len() > 0 {
                     match ch {
                         .Removed { key } | .Touched { key } | .Present { key, .. } | .Placements { key, .. } => skip_visited(mut revisit, key)
@@ -506,11 +603,35 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                                 fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
                             }
                         }
+                        if touched && google_outside(bounded, known) {
+                            meta += 1
+                            if meta >= 32 { break }
+                            continue
+                        }
+                        // Read earlier in this same listing (a pull that paused mid-page lists the
+                        // page again): no read, so a resumed page always moves on.
+                        let listed = !touched && known && (try { post.copy_listed(mut db, account, key)? } catch {
+                            sqlite.SqliteError { kind: k, extended, offset, message } => {
+                                provider.GmailLink.close(move link)
+                                fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                            }
+                        })
+                        if listed {
+                            batch.items.push(post.SyncItem.Present(key.clone()))
+                            meta += 1
+                            if meta >= 32 { break }
+                            continue
+                        }
+                        let need: u64 = if known { 20 } else { 60 }
+                        let wait = pace_wait_ms(sched, account, now_ms, need)
+                        if wait > 0 { idx -= 1; throttle_ms = wait; break }
+                        pace_spend(mut sched, account, now_ms, need)
+                        run.waiting = false
                         let got: Result<post.SyncItem, str> = try {
                             let item = google_item(mut link, login.secret, key, known, mut size)?
                             .Ok(move item)
                         } catch {
-                            e => .Err(pull_err_reason(e))
+                            e => { gt_fail(mut db, account, run, e, link.tally()); .Err(pull_err_reason(e)) }
                         }
                         match move got {
                             .Ok(item) => { fetched += 1; batch.items.push(move item) }
@@ -529,12 +650,19 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                             batch.items.push(post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred })
                             meta += 1
                             if meta >= 32 { break }
+                        } else if google_outside(bounded, false) {
+                            meta += 1
+                            if meta >= 32 { break }
                         } else {
+                            let wait = pace_wait_ms(sched, account, now_ms, 60)
+                            if wait > 0 { idx -= 1; throttle_ms = wait; break }
+                            pace_spend(mut sched, account, now_ms, 60)
+                            run.waiting = false
                             let got: Result<post.SyncItem, str> = try {
                                 let item = google_item(mut link, login.secret, key, false, mut size)?
                                 .Ok(move item)
                             } catch {
-                                e => .Err(pull_err_reason(e))
+                                e => { gt_fail(mut db, account, run, e, link.tally()); .Err(pull_err_reason(e)) }
                             }
                             match move got {
                                 .Ok(item) => { fetched += 1; batch.items.push(move item) }
@@ -546,23 +674,38 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     _ => { err_reason = .Some("Other"); break }
                 }
             }
-            if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
+            if err_reason is .None && throttle_ms == 0 && !paused && idx >= changes.len() && ridx < revisit.len() {
+                let wait = pace_wait_ms(sched, account, now_ms, 60)
                 if fetched >= AUTOSYNC_PULL_ITEMS {
                     paused = true
+                } else if wait > 0 {
+                    throttle_ms = wait
                 } else {
+                    pace_spend(mut sched, account, now_ms, 60)
                     let key = revisit[ridx].clone()
                     ridx += 1
                     let got: Result<post.SyncItem, str> = try {
                         let item = google_item(mut link, login.secret, key, false, mut size)?
                         .Ok(move item)
                     } catch {
-                        e => .Err(pull_err_reason(e))
+                        e => { gt_fail(mut db, account, run, e, link.tally()); .Err(pull_err_reason(e)) }
                     }
                     match move got {
                         .Ok(item) => { fetched += 1; batch.items.push(move item) }
                         .Err(r) => { err_reason = .Some(r) }
                     }
                 }
+            }
+            if err_reason is .None && throttle_ms > 0 {
+                // Logged once per wait and only when it is long: nearly every read waits a
+                // little at full pace, and per-read rows would push errors out of the log.
+                if !run.waiting {
+                    if throttle_ms >= GT_WAIT_LOG_MS { gt_wait(mut db, account, run, throttle_ms, sched, link.tally()) }
+                    run.waiting = true
+                }
+                std.sys.Sleep.sleep(std.num.min<u64>(throttle_ms, 250) * 1_000_000)
+                active_pull_replace(mut active, ActivePull.Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more, bounded, run })
+                return PullStep { committed, done: false }
             }
             if err_reason is .Some(reason) {
                 if batch.items.len() > 0 {
@@ -596,13 +739,17 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     }
                     _ => false
                 }
+                let spent = link.tally()
                 provider.GmailLink.close(move link)
                 if !save_ok {
+                    gt_end(mut db, account, run, "save failed", result, spent)
                     let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                 } else if finished {
+                    gt_end(mut db, account, run, if has_more { "page" } else { "complete" }, result, spent)
                     pull_record_ok(mut sched, account, login.kind, login.skip_meta, has_more, now_ms)
                 } else {
+                    gt_end(mut db, account, run, "paused", result, spent)
                     pull_record_paused(mut sched, account, now_ms)
                 }
                 return PullStep { committed, done: true }
@@ -618,11 +765,12 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 _ => false
             }
             if !chunk_ok {
+                gt_end(mut db, account, run, "chunk save failed", result, link.tally())
                 provider.GmailLink.close(move link)
                 pull_record_err(mut sched, account, now_ms)
                 return PullStep { committed, done: true }
             }
-            active_pull_replace(mut active, ActivePull.Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more })
+            active_pull_replace(mut active, ActivePull.Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more, bounded, run })
             PullStep { committed, done: false }
         }
     }
