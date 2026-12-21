@@ -114,6 +114,15 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         login.page_limit = 1
         login.head_only = !login.retry
     }
+    // While a Gmail account's inventory is still being listed, a check never drains it here:
+    // that pull is unpaced and spends the minute's quota in seconds. The paced background pull
+    // (pull_step.blood) carries the listing; a check only clears its backoff (autosync.blood).
+    if login.kind == "gmail" && login.page_limit == 0 && !login.retry && (name == "CheckNow" || name == "Sync" || name == "CheckNew") &&
+        !post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place='' AND checkpoint<>'' AND resetting=0", [.Text(account.clone())])? {
+        gt_deferred(mut db, account, name)
+        if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
+        return sync_delta(Transfer {}, name == "CheckNew")
+    }
     let report = transfer_mail(mut db, login, true)?
     if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
     if name == "RetryUnreadable" {

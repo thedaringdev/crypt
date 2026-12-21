@@ -200,7 +200,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                    rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
                    idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                    embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Sleep } fails { sqlite.SqliteError } {
     defer svc_replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -266,6 +266,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         if active_pull_conflicts(active, work) {
+            gt_stop(mut db, active, "interrupted by ${gt_work(work)}")
             active_pull_flush_and_drop(mut db, mut active)
             svc_rev = post.revision(mut db)?
         }
@@ -355,6 +356,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 compat_state.active_google = entry.ticket
                 let answer = google_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host, svc_replies)
                 compat_state.active_google = 0
+                google_connected(mut sched, answer, wall_ms())
                 book.signed_in(logins, mark, answer)
                 answer
             }
@@ -528,7 +530,7 @@ pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.S
 }
 
 pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake, std.sys.Sleep } {
     let dummy_ctl = std.sync.Channel.new<IdleCtl>(1)
     let dummy_ev = std.sync.Channel.new<IdleEvent>(1)
     let dummy_svc = std.sync.Channel.new<depot.Reply>(1)
@@ -548,7 +550,7 @@ pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sy
 pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
                             idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                             embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake, std.sys.Sleep } {
     defer tx.close()
     defer rx.close()
     defer svc_replies.close()

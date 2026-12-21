@@ -41,6 +41,56 @@ pub struct AccountPace {
     flush_failures: u32 = 0
     idle_active: bool = false
     nudged: bool = false
+    /// Gmail: `(ms, quota units)` spent by background pulls in the last minute (`pace_spend`).
+    spend: Vec<(u64, u64)> = []
+}
+
+/// Gmail's per-user quota is 6,000 units a minute; background pulls spend at most 90% of it,
+/// leaving room for opening mail, and at most this much in any one second, so a page of full
+/// downloads is spread out instead of spent in seconds (docs/engine.md, Quota).
+pub const GMAIL_MINUTE_BUDGET: u64 = 5_400
+pub const GMAIL_SECOND_BUDGET: u64 = 200
+/// Adding an account counts what its first page spent against the minute that follows.
+pub const GMAIL_SPEND_WINDOW_MS: u64 = 60_000
+
+/// Records `units` spent for `account` at `now_ms`, forgetting what is older than a minute.
+pub fn pace_spend(mut sched: AutoSync, account: str, now_ms: u64, units: u64) {
+    if units == 0 { return }
+    let idx = pace_index(mut sched, account)
+    let i: u64 = 0
+    while i < sched.paces[idx].spend.len() {
+        if sched.paces[idx].spend[i].0 + GMAIL_SPEND_WINDOW_MS <= now_ms {
+            let _ = sched.paces[idx].spend.remove(i) ?? (0u64, 0u64)
+        } else { i += 1 }
+    }
+    sched.paces[idx].spend.push((now_ms, units))
+}
+
+// How long until `spend` (oldest first) leaves room for `need` more within `budget` units per
+// `window_ms`: 0 when there is room now.
+priv fn pace_room_ms(spend: Vec<(u64, u64)>, now_ms: u64, need: u64, budget: u64, window_ms: u64) -> u64 {
+    let used: u64 = 0
+    for (at, units) in spend {
+        if at + window_ms > now_ms { used += units }
+    }
+    if used + need <= budget { return 0 }
+    for (at, units) in spend {
+        if at + window_ms <= now_ms { continue }
+        used -= units
+        if used + need <= budget { return at + window_ms - now_ms }
+    }
+    window_ms
+}
+
+/// How long a background Gmail pull waits before spending `need` more units for `account`.
+pub fn pace_wait_ms(sched: AutoSync, account: str, now_ms: u64, need: u64) -> u64 {
+    for p in sched.paces {
+        if p.account != account { continue }
+        let minute = pace_room_ms(p.spend, now_ms, need, GMAIL_MINUTE_BUDGET, GMAIL_SPEND_WINDOW_MS)
+        let second = pace_room_ms(p.spend, now_ms, need, GMAIL_SECOND_BUDGET, 1_000)
+        return std.num.max<u64>(minute, second)
+    }
+    0
 }
 
 pub struct AutoSync {

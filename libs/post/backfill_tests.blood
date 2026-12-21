@@ -1,0 +1,111 @@
+namespace post
+
+// An in-memory store: no file, provider or network is involved.
+
+const BFT_ACCOUNT: str = "gmail:test"
+const BFT_NOW: u64 = 1_766_000_000_000
+const BFT_DAY: u64 = 86_400_000
+
+fn bft_store() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    let _ = account_put(mut db, Remote { account: BFT_ACCOUNT, kind: .Gmail, address: "ana@example.invalid" }, BFT_NOW)?
+    let _ = sync_places(mut db, BFT_ACCOUNT, [Place { key: "INBOX", remote: "INBOX", name: "Inbox", role: .Inbox }], false, BFT_NOW)?
+    db
+}
+
+fn bft_mail(key: str, days_ago: u64) -> SyncItem {
+    SyncItem.Mail(SyncMail {
+        key: key.clone(), thread: key.clone(), mid: "${key}@example.invalid", sender: "Bo", address: "bo@example.invalid",
+        subject: key.clone(), date: (BFT_NOW - days_ago * BFT_DAY).to_i64(), text: "hello", places: ["INBOX"]
+    })
+}
+
+fn bft_messages(mut db: sqlite.Db) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT count(*) FROM messages WHERE account = ?1", [.Text(BFT_ACCOUNT)])?
+}
+
+test "a new account's chosen bound is kept until the person changes it" {
+    provide { sqlite.SqliteSys } {
+        let db = bft_store()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert !backfill_bound(mut db, BFT_ACCOUNT)?.bounded()
+        backfill_first(mut db, BFT_ACCOUNT, BFT_NOW - 180 * BFT_DAY, 0, BFT_NOW)?
+        let b = backfill_bound(mut db, BFT_ACCOUNT)?
+        assert b.after_ms == BFT_NOW - 180 * BFT_DAY && b.before_ms == 0 && b.since_ms == BFT_NOW
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, reset: true, end: .Complete("100") }, BFT_NOW)?
+        // A stream that has begun keeps its bound: signing in again never resets the download.
+        backfill_first(mut db, BFT_ACCOUNT, BFT_NOW - 30 * BFT_DAY, 0, BFT_NOW)?
+        assert backfill_bound(mut db, BFT_ACCOUNT)?.after_ms == BFT_NOW - 180 * BFT_DAY
+        let dir = run(mut db, "\"Directory\"", BFT_NOW)?
+        assert dir.contains("\"backfill\":{\"after_ms\":${BFT_NOW - 180 * BFT_DAY},\"before_ms\":null,\"since_ms\":${BFT_NOW}}")
+    }
+}
+
+test "SetBackfill refuses what is no range" {
+    provide { sqlite.SqliteSys } {
+        let db = bft_store()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let future = run(mut db, "{\"SetBackfill\":{\"account\":\"${BFT_ACCOUNT}\",\"after_ms\":${BFT_NOW + BFT_DAY}}}", BFT_NOW)?
+        assert future.starts_with("{\"err\"")
+        let inverted = run(mut db, "{\"SetBackfill\":{\"account\":\"${BFT_ACCOUNT}\",\"after_ms\":${BFT_NOW - BFT_DAY},\"before_ms\":${BFT_NOW - 2 * BFT_DAY}}}", BFT_NOW)?
+        assert inverted.starts_with("{\"err\"")
+        let nobody = run(mut db, "{\"SetBackfill\":{\"account\":\"gmail:nobody\",\"after_ms\":${BFT_NOW - BFT_DAY}}}", BFT_NOW)?
+        assert nobody.starts_with("{\"err\"")
+        assert !backfill_bound(mut db, BFT_ACCOUNT)?.bounded()
+        assert run(mut db, "{\"SetBackfill\":{\"account\":\"${BFT_ACCOUNT}\"}}", BFT_NOW)? == "{\"ok\":\"NoChange\"}"
+    }
+}
+
+test "narrowing relists the account and only mail inside the bound stays" {
+    provide { sqlite.SqliteSys } {
+        let db = bft_store()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, reset: true, end: .More("list:100:") }, BFT_NOW)?
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, items: [bft_mail("new", 3), bft_mail("mid", 90), bft_mail("old", 400)],
+            end: .Complete("100") }, BFT_NOW)?
+        assert bft_messages(mut db)? == 3
+        assert sync_progress(mut db, BFT_ACCOUNT, "")?.checkpoint == "100"
+
+        let set = "{\"SetBackfill\":{\"account\":\"${BFT_ACCOUNT}\",\"after_ms\":${BFT_NOW - 180 * BFT_DAY}}}"
+        assert run(mut db, set, BFT_NOW)? == "{\"ok\":\"Configured\"}"
+        assert run(mut db, set, BFT_NOW)? == "{\"ok\":\"NoChange\"}"
+        // The progress is forgotten, so the next pull lists again from a fresh baseline ...
+        let p = sync_progress(mut db, BFT_ACCOUNT, "")?
+        assert p.checkpoint == "" && p.cursor == ""
+        // ... and nothing leaves before that listing completes.
+        assert bft_messages(mut db)? == 3
+
+        // The bounded listing (as pull.blood sends it) names what is inside the bound.
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, reset: true, end: .More("list:200:") }, BFT_NOW)?
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT,
+            items: [SyncItem.Placed { key: "new", places: ["INBOX"], unread: false, starred: false },
+                    SyncItem.Placed { key: "mid", places: ["INBOX"], unread: false, starred: false }],
+            end: .Complete("200") }, BFT_NOW)?
+        assert bft_messages(mut db)? == 2
+        assert get_int(mut db, "SELECT count(*) FROM messages WHERE account = ?1 AND subject = 'old'", [.Text(BFT_ACCOUNT)])? == 0
+
+        // Back to the whole mailbox: the bound goes and the account lists everything again.
+        assert run(mut db, "{\"SetBackfill\":{\"account\":\"${BFT_ACCOUNT}\",\"after_ms\":null,\"before_ms\":null}}", BFT_NOW)? == "{\"ok\":\"Configured\"}"
+        assert !backfill_bound(mut db, BFT_ACCOUNT)?.bounded()
+        assert run(mut db, "\"Directory\"", BFT_NOW)?.contains("\"backfill\":null")
+    }
+}
+
+test "a copy read in the listing under way is known as listed until it completes" {
+    provide { sqlite.SqliteSys } {
+        let db = bft_store()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, reset: true, end: .More("list:100:") }, BFT_NOW)?
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, items: [bft_mail("a", 1)], end: .Open }, BFT_NOW)?
+        assert copy_listed(mut db, BFT_ACCOUNT, "a")?
+        assert !copy_listed(mut db, BFT_ACCOUNT, "b")?
+        // A new listing: what the last one read must be read again for its labels.
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, reset: true, end: .More("list:200:") }, BFT_NOW)?
+        assert !copy_listed(mut db, BFT_ACCOUNT, "a")?
+        let _ = sync_apply(mut db, SyncBatch { account: BFT_ACCOUNT, items: [SyncItem.Present("a")], end: .Complete("200") }, BFT_NOW)?
+        assert !copy_listed(mut db, BFT_ACCOUNT, "a")?
+        assert get_int(mut db, "SELECT count(*) FROM messages", [])? == 1
+    }
+}

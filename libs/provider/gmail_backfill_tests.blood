@@ -1,0 +1,41 @@
+namespace provider
+
+// No network: requests are built and answers parsed as data.
+
+test "a backfill bound becomes the listing's query" {
+    assert gmail_backfill_query(GmailBackfill {}) == ""
+    assert gmail_backfill_query(GmailBackfill { after_s: 1700000000, since_s: 1750000000 }) == "after:1700000000"
+    assert gmail_backfill_query(GmailBackfill { after_s: 1700000000, before_s: 1710000000 }) == "after:1700000000 before:1710000000"
+    // A range that ended before it was chosen still lists mail that arrived since then.
+    assert gmail_backfill_query(GmailBackfill { after_s: 1700000000, before_s: 1710000000, since_s: 1750000000 })
+        == "(after:1700000000 before:1710000000) OR after:1750000000"
+    assert gmail_backfill_query(GmailBackfill { before_s: 1710000000, since_s: 1750000000 })
+        == "(before:1710000000) OR after:1750000000"
+}
+
+test "only the inventory listing carries the bound" {
+    let q = "after:1700000000"
+    assert gmail_pull_call("", 100, q)? == GmailCall.Profile
+    let first = gmail_pull_call("list:123:", 100, q)?
+    assert first == GmailCall.List { label: "", query: q.clone(), page: "", max: 100, spam_trash: true }
+    let next = gmail_pull_call("list:123:tok", 100, q)?
+    assert next == GmailCall.List { label: "", query: q.clone(), page: "tok", max: 100, spam_trash: true }
+    // History replay is never filtered: new mail arrives whatever the bound.
+    assert gmail_pull_call("123", 100, q)? == GmailCall.History { start: "123", page: "", max: 500 }
+    assert gmail_pull_call("hist:123:tok", 100, q)? == GmailCall.History { start: "123", page: "tok", max: 500 }
+    let req = gmail_request(GMAIL_API, gmail_pull_call("list:123:", 100, q)?)?
+    assert req.url.contains("q=after%3A1700000000")
+    let open = gmail_request(GMAIL_API, gmail_pull_call("list:123:", 100, "")?)?
+    assert !open.url.contains("q=")
+}
+
+test "a query with a control byte is refused before any request" {
+    let refused = try {
+        let _ = gmail_pull_call("list:123:", 100, "after:1\r\nX: y")?
+        false
+    } catch {
+        ProviderError.Protocol => true
+        _ => false
+    }
+    assert refused
+}

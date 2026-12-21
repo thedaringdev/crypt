@@ -102,6 +102,9 @@ pub fn palette_refresh(mut s: Shell) {
         date_jump_menu(s, query, mut table, mut hits)
     } else if s.palette.mode == PaletteMode.ExtraConfirm {
         extra_confirm_menu(s, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Backfill {
+        // A Gmail account's mail to download: the presets and a typed range (backfill.blood).
+        backfill_menu(s, query, mut table, mut hits)
     } else if s.palette.mode == PaletteMode.ExtraLabels {
         extra_labels_menu(s, query, mut table, mut hits)
     } else if s.palette.mode == PaletteMode.SearchTips {
@@ -501,7 +504,7 @@ pub fn draw_palette(s: Shell, mut v: ui.slab.View<Act>) {
         v.shared("mail-commands")
     } else { v.style(surface) }
     v.describe_dialog()
-    v.describe(0, if s.palette.mode == PaletteMode.Unattached { unattached_hint(s) } else if s.palette.mode == PaletteMode.Space { spaces_title(s) } else if snip_card(s) { "Snippet" } else if le_owns(s.palette.mode) { label_editor_hint(s) } else if sia_owns(s.palette.mode) { sia_title(s) } else if og_owns(s.palette.mode) { outbox_hint(s) } else if s.palette.mode == PaletteMode.Drafts { "Drafts" } else if pal_labels(s) { "Labels" } else if find_mode(s.palette.mode) { find_hint(s.palette.mode) } else if s.palette.mode == PaletteMode.Screening { screening_title(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_title(s) } else if s.palette.mode == PaletteMode.Rules { "Rules" } else if later_mode(s) { "Reminders" } else if s.palette.mode == PaletteMode.Agenda { "Agenda" } else if s.palette.mode == PaletteMode.Quiet { quiet_title(s) } else if s.palette.mode == PaletteMode.Follow { follow_title(s) } else if la_owns(s.palette.mode) { la_title(s.palette.mode) } else if keymap_mode(s.palette.mode) { keymap_menu_title() } else if link_pick_mode(s.palette.mode) { link_pick_title(s.palette.mode) } else if s.palette.mode == PaletteMode.GoToDate { date_jump_hint() } else if s.palette.mode == PaletteMode.SearchTips { search_tips_title() } else if s.palette.mode == PaletteMode.FollowDraft { "Remind me if no reply" } else if s.palette.mode == PaletteMode.ExtraConfirm { extra_confirm_title(s) } else if s.palette.mode == PaletteMode.ExtraLabels { "Labels" } else { "Command menu" })
+    v.describe(0, if s.palette.mode == PaletteMode.Unattached { unattached_hint(s) } else if s.palette.mode == PaletteMode.Space { spaces_title(s) } else if snip_card(s) { "Snippet" } else if le_owns(s.palette.mode) { label_editor_hint(s) } else if sia_owns(s.palette.mode) { sia_title(s) } else if og_owns(s.palette.mode) { outbox_hint(s) } else if s.palette.mode == PaletteMode.Drafts { "Drafts" } else if pal_labels(s) { "Labels" } else if find_mode(s.palette.mode) { find_hint(s.palette.mode) } else if s.palette.mode == PaletteMode.Screening { screening_title(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_title(s) } else if s.palette.mode == PaletteMode.Rules { "Rules" } else if later_mode(s) { "Reminders" } else if s.palette.mode == PaletteMode.Agenda { "Agenda" } else if s.palette.mode == PaletteMode.Quiet { quiet_title(s) } else if s.palette.mode == PaletteMode.Follow { follow_title(s) } else if la_owns(s.palette.mode) { la_title(s.palette.mode) } else if keymap_mode(s.palette.mode) { keymap_menu_title() } else if link_pick_mode(s.palette.mode) { link_pick_title(s.palette.mode) } else if s.palette.mode == PaletteMode.GoToDate { date_jump_hint() } else if s.palette.mode == PaletteMode.SearchTips { search_tips_title() } else if s.palette.mode == PaletteMode.FollowDraft { "Remind me if no reply" } else if s.palette.mode == PaletteMode.ExtraConfirm { extra_confirm_title(s) } else if s.palette.mode == PaletteMode.Backfill { backfill_title(s) } else if s.palette.mode == PaletteMode.ExtraLabels { "Labels" } else { "Command menu" })
     pal_head(s, k, mut v)
     rule(mut v, "under", k.hair)
     pal_rows(s, k, pal_room(s, top), mut v)
@@ -554,6 +557,7 @@ fn pal_head(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
     if link_pick_mode(s.palette.mode) { hint = link_pick_hint(s.palette.mode) }
     if s.palette.mode == PaletteMode.GoToDate { hint = date_jump_hint() }
     if s.palette.mode == PaletteMode.ExtraConfirm { hint = extra_confirm_hint(s) }
+    if s.palette.mode == PaletteMode.Backfill { hint = backfill_hint() }
     if s.palette.mode == PaletteMode.ExtraLabels { hint = "Go to label…" }
     if s.palette.mode == PaletteMode.SearchTips { hint = search_tips_hint() }
     v.field_in("q", hint, .Fill, .Fixed(40.0), font(PT_PALETTE, ui.FACE_REGULAR), s.palette.query, on_palette_edit)
@@ -679,6 +683,7 @@ fn pal_empty(s: Shell) -> str {
     if link_pick_mode(s.palette.mode) { return link_pick_empty(s) }
     // How a date is typed, or that what is typed is none (date_jump.blood).
     if s.palette.mode == PaletteMode.GoToDate { return date_jump_empty(s) }
+    if s.palette.mode == PaletteMode.Backfill { return backfill_empty(s) }
     if s.palette.mode == PaletteMode.ExtraLabels { return if std.text.trim(s.palette.query.value) == "" { NO_LABELS } else { "No labels match" } }
     if s.palette.mode == PaletteMode.SearchTips { return search_tips_empty() }
     // A Crypt link that is mistyped, or that can't open from here, says so (mail_jump.blood).

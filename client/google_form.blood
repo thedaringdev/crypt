@@ -5,6 +5,11 @@ namespace crypt
 pub struct GoogleForm {
     active: bool = false
     bundled: bool = false
+    /// How much of a new account's mail to download (backfill.blood), and the bound it came
+    /// to when the form was sent (UTC ms, 0 open on that side).
+    range: BackfillChoice = BackfillChoice.All
+    after_ms: u64 = 0
+    before_ms: u64 = 0
 }
 
 fn google_kept(old: GoogleForm) -> GoogleForm {
@@ -22,6 +27,21 @@ fn google_mode(mut s: Shell) {
 fn google_submit(mut s: Shell) {
     if !secure_input() || !s.setup.offered || !s.setup.open || !s.setup.google.active || !(s.setup.step is .Server) { return }
     if setup_address_problem(s.setup.address.value) != "" { return }
+    s.setup.google.after_ms = 0
+    s.setup.google.before_ms = 0
+    if google_offers_range(s) {
+        let now = s.clock.now_ms
+        let off = s.clock.offset_s
+        let pick = if s.setup.google.range == BackfillChoice.Custom {
+            match bkf_read(s.setup.range.value, now, off) {
+                .Pick { pick } => pick.clone()
+                .Unknown { why } => { setup_say(mut s, why, .Range); return }
+                .Partial => { setup_say(mut s, "Type a date or a range, like March 2024 or Jan 2024 to Jun 2024.", .Range); return }
+            }
+        } else { bkf_preset(s.setup.google.range, now, off) }
+        s.setup.google.after_ms = pick.after_ms
+        s.setup.google.before_ms = pick.before_ms
+    }
     s.setup.problem = ""
     s.setup.step = .Asking
     s.setup.tickets += 1
@@ -43,7 +63,8 @@ fn google_take(mut s: Shell) -> Option<GoogleSignIn> needs { NativeDesktop, Nati
         if move bundled is .Some(client) {
             s.setup.step = .Held
             return .Some(GoogleSignIn { ticket: s.setup.waiting, account: s.setup.rejoin.clone(),
-                address: s.setup.address.value.clone(), client })
+                address: s.setup.address.value.clone(), client,
+                after_ms: s.setup.google.after_ms, before_ms: s.setup.google.before_ms })
         }
     }
     let bytes = std.bytes.Bytes.zeroed(65_536)
@@ -53,8 +74,89 @@ fn google_take(mut s: Shell) -> Option<GoogleSignIn> needs { NativeDesktop, Nati
     if count <= 65_536 && google_client(bytes.view_range(0, count)) is .Some(client) {
         s.setup.step = .Held
         return .Some(GoogleSignIn { ticket: s.setup.waiting, account: s.setup.rejoin.clone(),
-            address: s.setup.address.value.clone(), client })
+            address: s.setup.address.value.clone(), client,
+            after_ms: s.setup.google.after_ms, before_ms: s.setup.google.before_ms })
     }
     setup_unsubmit(mut s, "Choose a Google Desktop client JSON file.")
     .None
+}
+
+// How much mail a new account downloads: a well of four cells under the address, and a field
+// for a typed range when Custom is chosen. Signing in again keeps the bound the account has.
+
+/// Whether the form offers the choice: a new Gmail account, before its sign-in is sent.
+fn google_offers_range(s: Shell) -> bool {
+    s.setup.google.active && s.setup.rejoin == "" && !s.setup.smtp && s.setup.step is .Server
+}
+
+fn google_range(mut s: Shell, choice: BackfillChoice) {
+    if !s.setup.open || !google_offers_range(s) { return }
+    s.setup.google.range = choice
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.focus_next = if choice == BackfillChoice.Custom { fid_setup(.Range) } else { fid_setup_go() }
+}
+
+/// How tall the choice stands in the form.
+fn google_range_h(s: Shell) -> f32 {
+    if !google_offers_range(s) { return 0.0 }
+    if s.setup.google.range == BackfillChoice.Custom { 2.0 * SETUP_FIELD_H + SETUP_ROW_GAP } else { SETUP_FIELD_H }
+}
+
+/// What the line over the button says of the choice: what will be downloaded.
+fn google_range_words(s: Shell) -> str {
+    if !google_offers_range(s) { return "" }
+    let off = s.clock.offset_s
+    match s.setup.google.range {
+        .All => "Syncs every message. A large mailbox can take hours."
+        .Year | .Half | .Quarter => {
+            let pick = bkf_preset(s.setup.google.range, s.clock.now_ms, off)
+            "Syncs mail ${bkf_phrase(pick.after_ms, 0, off)}. Older mail stays in Gmail."
+        }
+        .Custom => match bkf_read(s.setup.range.value, s.clock.now_ms, off) {
+            .Pick { pick } => "Syncs mail ${bkf_phrase(pick.after_ms, pick.before_ms, off)}. New mail always arrives."
+            .Unknown { why } => why.clone()
+            .Partial => "Type a date or a range, like March 2024 or Jan 2024 to Jun 2024."
+        }
+    }
+}
+
+fn google_range_fields(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    if !google_offers_range(s) { return }
+    let names: f32 = if inner < 300.0 { 84.0 } else { 104.0 }
+    let short = inner < 420.0
+    let row = setup_row(k, "download", "Sync", names, mut v)
+    let cells = v.row("cells", .Fill, .Fixed(SETUP_FIELD_H), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    google_cell(s, k, "all", if short { "All" } else { "All mail" }, .All, mut v)
+    google_cell(s, k, "year", "1 year", .Year, mut v)
+    google_cell(s, k, "half", if short { "6 mo" } else { "6 months" }, .Half, mut v)
+    google_cell(s, k, "quarter", if short { "3 mo" } else { "3 months" }, .Quarter, mut v)
+    google_cell(s, k, "custom", "Custom", .Custom, mut v)
+    v.end(move cells)
+    v.end(move row)
+    if s.setup.google.range != BackfillChoice.Custom { return }
+    v.spacer("range_gap", .Fill, .Fixed(SETUP_ROW_GAP))
+    let well = setup_well(k, "range", .Fill, mut v)
+    v.field_in("q", "Since March 2024, or Jan 2024 to Jun 2024", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.range, on_setup_range)
+    setup_well_end(k, s.setup.range, mut v, move well)
+}
+
+/// One choice: a key's face while it is chosen, else quiet words on the well's floor.
+fn google_cell(s: Shell, k: Look, key: str, words: str, choice: BackfillChoice, mut v: ui.slab.View<Act>) {
+    let chosen = s.setup.google.range == choice
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(key, words, .Fill, .Fill, font_mid(PT_META, weight), Act.GoogleRange { choice })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
 }

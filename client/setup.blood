@@ -30,7 +30,7 @@ pub enum SetupStep {
 
 /// A field of the form.
 @derive(Copy, Eq)
-pub enum SetupField { Address, Host, Port, User }
+pub enum SetupField { Address, Host, Port, User, Range }
 
 /// A password as it was typed into the host's secure field: bytes in memory and nowhere
 /// else, with no copy and no encoding. Whoever lets one go overwrites it first (`wipe`); the
@@ -89,6 +89,8 @@ pub struct Setup {
     host: ui.TextField = ui.TextField {}
     port: ui.TextField = ui.TextField {}
     user: ui.TextField = ui.TextField {}
+    /// A new Gmail account's own range of mail to download, as typed (google_form.blood).
+    range: ui.TextField = ui.TextField {}
     /// Typed by the person: neither a new address nor a lookup's answer fills these in again.
     host_typed: bool = false
     port_typed: bool = false
@@ -111,6 +113,7 @@ pub fn on_setup_address(move change: ui.FieldChange) -> Act { Act.SetupEdit { fi
 pub fn on_setup_host(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Host, change: move change } }
 pub fn on_setup_port(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Port, change: move change } }
 pub fn on_setup_user(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.User, change: move change } }
+pub fn on_setup_range(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Range, change: move change } }
 
 /// Whether adding an account is offered here. The host says so once, before the first frame:
 /// only for a mailbox it keeps itself (no demo, no service), where it can take a password in
@@ -171,6 +174,7 @@ pub fn setup_edit(mut s: Shell, field: SetupField, change: ui.FieldChange) {
         .Host => s.setup.step is .Server && s.setup.host.apply_change(change) is .Changed
         .Port => s.setup.step is .Server && s.setup.port.apply_change(change) is .Changed
         .User => s.setup.step is .Server && s.setup.user.apply_change(change) is .Changed
+        .Range => s.setup.step is .Server && s.setup.google.active && s.setup.range.apply_change(change) is .Changed
     }
     if !changed { return }
     // A field left as the form filled it still follows the address and its lookup.
@@ -179,6 +183,7 @@ pub fn setup_edit(mut s: Shell, field: SetupField, change: ui.FieldChange) {
         .Host => { s.setup.host_typed = s.setup.host.value != "" }
         .Port => { s.setup.port_typed = std.text.trim(s.setup.port.value) != (if s.setup.smtp { "465" } else { "993" }) }
         .User => { s.setup.user_typed = s.setup.user.value != "" && s.setup.user.value != s.setup.asked }
+        .Range => ()
     }
     s.setup.problem = ""
     s.setup.problem_at = .None
@@ -489,6 +494,11 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         if sending != "" && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
         let google = wire_flag(reply, "google")
         let microsoft = wire_flag(reply, "microsoft")
+        // The rest of a new account's mail comes from the background pull: keep it running.
+        if s.prefs.auto_sync && !s.automatic && reading != "" {
+            s.automatic = true
+            s.next_incoming = s.clock.now_ms + AUTOSYNC_INITIAL_MS
+        }
         if sending == "" {
             for i in 0..s.out.online_send.len() {
                 if s.out.online_send[i] == reading { let _ = s.out.online_send.remove(i) ?? ""; break }

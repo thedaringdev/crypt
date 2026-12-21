@@ -56,6 +56,40 @@ pub enum GmailCall {
     DraftDelete { id: str }
 }
 
+/// How far back an account's inventory listing reaches (UTC seconds; 0 is unbounded on that
+/// side). `since_s` is when the bound was chosen: mail that arrived after it is always listed,
+/// so a history gap's relisting never voids new mail that a past `before_s` would exclude.
+/// History replay is never filtered: new mail arrives whatever the bound.
+@derive(Eq, Show, Clone, Copy)
+pub struct GmailBackfill {
+    after_s: u64 = 0
+    before_s: u64 = 0
+    since_s: u64 = 0
+}
+
+/// What one link has spent, for diagnostics only (`GmailLink.tally`): counts, Google's
+/// per-method quota units (an estimate from the published table) and the last answer's
+/// status. Never a message ID, a page token, an address or a server's own words.
+@derive(Clone)
+pub struct GmailTally {
+    calls: u64 = 0
+    units: u64 = 0
+    raw: u64 = 0
+    reads: u64 = 0
+    lists: u64 = 0
+    histories: u64 = 0
+    other: u64 = 0
+    /// Reply body bytes.
+    bytes: u64 = 0
+    /// `(monotonic ns, units)` of each call in the last minute.
+    recent: Vec<(u64, u64)> = []
+    /// The last call's schema name ("messages.get") and HTTP status (0 before an answer).
+    last_call: str = ""
+    last_status: u16 = 0
+    /// When the link opened (monotonic ns).
+    opened_ns: u64 = 0
+}
+
 @derive(Eq, Show, Clone)
 pub struct GmailProfile {
     address: str

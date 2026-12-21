@@ -17,6 +17,8 @@ pub struct Transfer {
     drafts: u64 = 0
     applied: u64 = 0
     unresolved: u64 = 0
+    /// Gmail: the quota units the transfer's link spent (provider.GmailTally).
+    units: u64 = 0
 }
 
 fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
@@ -110,6 +112,9 @@ priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
 fn prepare_pull(mut db: sqlite.Db, login: SignIn)
     needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
     register_login(mut db, login, true)?
+    if login.kind == "gmail" && (login.backfill_after_ms != 0 || login.backfill_before_ms != 0) {
+        post.backfill_first(mut db, login.account, login.backfill_after_ms, login.backfill_before_ms, wall_ms())?
+    }
     // Revoke capabilities before incoming rules can use them. New permissions
     // become available only once the pull itself has succeeded.
     let prior = post.transfer_rights(mut db, login.account)?
@@ -168,6 +173,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
             if login.send { deliver_google(mut db, mut link, login, mut result)? }
             if login.write && result.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut result, .All)? }
         }
+        result.units = link.tally().units
     } else {
         if pull || login.write {
             let server = provider.MailServer { host: login.host.clone(), port: login.port }

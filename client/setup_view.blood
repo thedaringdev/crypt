@@ -34,6 +34,7 @@ pub fn fid_setup(field: SetupField) -> ui.Id {
         .Host => setup_all().child("fields").child("host").child("well").child("q")
         .Port => setup_all().child("fields").child("port").child("well").child("q")
         .User => setup_all().child("fields").child("user").child("well").child("q")
+        .Range => setup_all().child("range").child("q")
     }
 }
 
@@ -66,7 +67,7 @@ fn setup_sentence(s: Shell) -> str {
 /// What the line over the button says: what is wrong, else where a waiting sign-in stands.
 fn setup_status_words(s: Shell) -> str {
     if s.setup.problem != "" { return s.setup.problem.clone() }
-    if s.setup.google.active { return "" }
+    if s.setup.google.active { return google_range_words(s) }
     if s.setup.microsoft.active { return microsoft_status(s) }
     if s.setup.step is .Held { return "Nothing has been sent to ${s.setup.entry.host} yet." }
     ""
@@ -98,7 +99,7 @@ fn setup_words_h(text: str, inner: f32) -> f32 {
 /// How tall the form's content stands at its step, every part of it a fixed height.
 fn setup_height(s: Shell, inner: f32) -> f32 {
     let fields: f32 = if s.setup.step is .Address { SETUP_FIELD_H }
-        else if s.setup.google.active { SETUP_TITLE_H }
+        else if s.setup.google.active { SETUP_TITLE_H + google_range_h(s) }
         else if s.setup.microsoft.active { SETUP_TITLE_H + microsoft_fields_h(s) }
         else { SETUP_TITLE_H + 3.0 * SETUP_FIELD_H + 2.0 * SETUP_ROW_GAP }
     2.0 * SETUP_PAD + SETUP_TITLE_H + SETUP_UNDER_TITLE + setup_words_h(setup_sentence(s), inner) + SETUP_OVER_FIELDS
@@ -173,6 +174,7 @@ fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
         v.spacer("over_fields", .Fill, .Fixed(SETUP_OVER_FIELDS))
         if s.setup.microsoft.active { microsoft_fields(s, k, inner, mut v) }
         else if !s.setup.google.active { setup_server(s, k, inner, mut v) }
+        else { google_range_fields(s, k, inner, mut v) }
     }
     v.spacer("over_status", .Fill, .Fixed(SETUP_OVER_STATUS))
     if setup_help(s) != "" {

@@ -1,0 +1,248 @@
+/// Gmail sync diagnostics (libs/post/sync_log.blood): one row as each page lands and one where
+/// a call fails, with what the link has spent (provider.GmailTally) so a quota failure can be
+/// read afterwards: `{"SyncLog":{"account":…}}`, or the profile's `sync_log` table. Only counts,
+/// timings, quota estimates, statuses and allowlisted reason symbols are written. Logging never
+/// changes what a sync does: a row that can't be written is dropped.
+namespace crypt
+
+/// Where a pull is: `mode` "connect" (adding the account), "foreground" or "background";
+/// `stage` "profile", "list" or "history" by the cursor; `page` counts pages from 1.
+@derive(Clone)
+pub struct GtRun {
+    mode: str = ""
+    stage: str = ""
+    page: u64 = 0
+    started_ns: u64 = 0
+    /// A background read is waiting for quota (pull_step.blood): logged once as it starts.
+    waiting: bool = false
+}
+
+/// A JSON object of known keys, built as text: no value is ever a provider's own words.
+struct GtLine {
+    text: str = ""
+}
+
+fn GtLine.key(mut j: GtLine, k: str) {
+    j.text.push(if j.text.len() == 0 { "{" } else { "," })
+    j.text.push(std.json.encode(k))
+    j.text.push(":")
+}
+
+fn GtLine.num(mut j: GtLine, k: str, v: u64) {
+    j.key(k)
+    j.text.push("${v}")
+}
+
+fn GtLine.word(mut j: GtLine, k: str, v: str) {
+    j.key(k)
+    j.text.push(std.json.encode(v))
+}
+
+fn GtLine.flag(mut j: GtLine, k: str, v: bool) {
+    j.key(k)
+    j.text.push(if v { "true" } else { "false" })
+}
+
+fn GtLine.done(j: GtLine) -> str { if j.text.len() == 0 { "{}" } else { "${j.text}}" } }
+
+/// The stage a cursor reads from, never the cursor itself (it holds a page token).
+fn gt_stage(cursor: str) -> str {
+    if cursor == "" { "profile" } else if cursor.starts_with("list:") { "list" } else { "history" }
+}
+
+fn gt_run(mode: str, cursor: str) -> GtRun needs { std.sys.Clock } {
+    GtRun { mode: mode.clone(), stage: gt_stage(cursor), started_ns: std.sys.Clock.now() }
+}
+
+fn gt_kind(k: provider.FailureKind) -> str {
+    match k {
+        .RateLimited => "RateLimited"
+        .Permission => "Permission"
+        .NotFound => "NotFound"
+        .InvalidRequest => "InvalidRequest"
+        .Refused => "Refused"
+        .Unavailable => "Unavailable"
+        .InvalidResponse => "InvalidResponse"
+        .Limit => "Limit"
+    }
+}
+
+fn gt_error(mut j: GtLine, e: provider.ProviderError) {
+    let name = match e {
+        .SendRejected { .. } => "SendRejected"
+        .Provider { .. } => "Provider"
+        .Unsupported => "Unsupported"
+        .InvalidCheckpoint => "InvalidCheckpoint"
+        .Gone => "Gone"
+        .Limit => "Limit"
+        .Offline => "Offline"
+        .Authorization => "Authorization"
+        .Protocol => "Protocol"
+        .Refused => "Refused"
+        .Tls => "Tls"
+        .Throttled => "Throttled"
+        .RetryAfter { .. } => "RetryAfter"
+        .Uncertain => "Uncertain"
+        .NotSent => "NotSent"
+    }
+    j.word("error", name)
+    if e is .Provider { failure } {
+        j.word("kind", gt_kind(failure.kind))
+        if failure.status is .Some(code) { j.num("status", code.to_u64()) }
+        if failure.reason != "" { j.word("reason", failure.reason) }
+        if failure.at != "" { j.word("at", failure.at) }
+        if failure.retry_after is .Some(seconds) { j.num("retry_after_s", seconds) }
+    }
+    if e is .RetryAfter { seconds } { j.num("retry_after_s", seconds) }
+}
+
+fn gt_tally(mut j: GtLine, t: provider.GmailTally, now_ns: u64) {
+    j.num("calls", t.calls)
+    j.num("units", t.units)
+    j.num("units_last_min", t.last_minute(now_ns))
+    j.num("raw", t.raw)
+    j.num("reads", t.reads)
+    j.num("lists", t.lists)
+    j.num("histories", t.histories)
+    j.num("other", t.other)
+    j.num("bytes", t.bytes)
+    if t.last_call != "" { j.word("last_call", t.last_call) }
+    j.num("last_status", t.last_status.to_u64())
+    if t.opened_ns != 0 && now_ns > t.opened_ns { j.num("link_ms", (now_ns - t.opened_ns) / 1_000_000) }
+}
+
+fn gt_head(mut j: GtLine, run: GtRun, now_ns: u64) {
+    j.word("mode", run.mode)
+    if run.stage != "" { j.word("stage", run.stage) }
+    if run.page != 0 { j.num("page", run.page) }
+    if run.started_ns != 0 && now_ns > run.started_ns { j.num("elapsed_ms", (now_ns - run.started_ns) / 1_000_000) }
+}
+
+fn gt_write(mut db: sqlite.Db, account: str, event: str, j: GtLine) needs { sqlite.SqliteSys, std.sys.Time } {
+    let _ = try { post.sync_log_add(mut db, account, event, j.done(), wall_ms())?; () } catch { _ => () }
+}
+
+/// A pull begins: where it reads from and whether a backfill bounds it.
+fn gt_start(mut db: sqlite.Db, account: str, run: GtRun, bounded: bool) needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let j = GtLine {}
+    gt_head(mut j, run, std.sys.Clock.now())
+    j.flag("bounded", bounded)
+    gt_write(mut db, account, "pull.start", j)
+}
+
+/// A page landed: what it held, what the pull has stored so far and what the link spent.
+fn gt_page(mut db: sqlite.Db, account: str, run: GtRun, changes: u64, more: bool, result: Transfer, t: provider.GmailTally)
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let j = GtLine {}
+    gt_head(mut j, run, now)
+    j.num("changes", changes)
+    j.flag("more", more)
+    j.num("stored", result.stored)
+    j.num("updated", result.updated)
+    j.num("removed", result.removed)
+    j.num("unreadable", result.skipped)
+    gt_tally(mut j, t, now)
+    gt_write(mut db, account, "pull.page", j)
+}
+
+/// A call failed: the error's allowlisted facts and what the link had spent when it did.
+fn gt_fail(mut db: sqlite.Db, account: str, run: GtRun, e: provider.ProviderError, t: provider.GmailTally)
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let j = GtLine {}
+    gt_head(mut j, run, now)
+    gt_error(mut j, e)
+    gt_tally(mut j, t, now)
+    gt_write(mut db, account, "pull.error", j)
+}
+
+/// A pull ended without a provider error (`outcome` "complete", "paused" or "limit").
+fn gt_end(mut db: sqlite.Db, account: str, run: GtRun, outcome: str, result: Transfer, t: provider.GmailTally)
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let j = GtLine {}
+    gt_head(mut j, run, now)
+    j.word("outcome", outcome)
+    j.num("pages", result.pages)
+    j.num("stored", result.stored)
+    gt_tally(mut j, t, now)
+    gt_write(mut db, account, "pull.end", j)
+}
+
+/// What adding a Google account answered the form, and the error it came from, if any.
+fn gt_connect(mut db: sqlite.Db, account: str, answer: str, cause: str) needs { sqlite.SqliteSys, std.sys.Time } {
+    let j = GtLine {}
+    j.word("answer", answer)
+    if cause != "" { j.word("cause", cause) }
+    gt_write(mut db, account, "connect.end", j)
+}
+
+/// A command's name alone (its first JSON key), never its arguments.
+fn gt_command(json: str) -> str {
+    match json_value(json) {
+        .Str { value } => if value.len() <= 40 { value.clone() } else { "Command" }
+        .Object { keys, .. } => if keys.len() > 0 && keys.get(0).len() <= 40 { keys.get(0).clone() } else { "Command" }
+        _ => "Command"
+    }
+}
+
+/// What kind of work interrupted a pull.
+fn gt_work(work: Work) -> str {
+    match work {
+        .Command { json } => gt_command(json)
+        .SignInImap { .. } => "SignInImap"
+        .SignInGoogle { .. } => "SignInGoogle"
+        .SignInMicrosoft { .. } => "SignInMicrosoft"
+        .MailboxChanges { .. } => "MailboxChanges"
+        .FolderRead { .. } => "FolderRead"
+        .Release { .. } => "Release"
+        .UploadDraft { .. } => "UploadDraft"
+        .Import { .. } => "Import"
+        _ => "Other"
+    }
+}
+
+/// A background pull stops before its page is done (`why`: what stopped it).
+fn gt_stop(mut db: sqlite.Db, active: ActivePull, why: str) needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let .Gmail { account, link, run, idx, changes, fetched, .. } = active else { return }
+    let now = std.sys.Clock.now()
+    let j = GtLine {}
+    gt_head(mut j, run, now)
+    j.word("why", why)
+    j.num("at_change", idx)
+    j.num("of_changes", changes.len())
+    j.num("fetched", fetched)
+    gt_tally(mut j, link.tally(), now)
+    gt_write(mut db, account, "pull.stop", j)
+}
+
+/// A background read waits for quota room: once as the wait begins.
+fn gt_wait(mut db: sqlite.Db, account: str, run: GtRun, wait_ms: u64, sched: AutoSync, t: provider.GmailTally)
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let j = GtLine {}
+    gt_head(mut j, run, now)
+    j.num("wait_ms", wait_ms)
+    let spent: u64 = 0
+    for p in sched.paces {
+        if p.account != account { continue }
+        for (at, units) in p.spend {
+            if at + GMAIL_SPEND_WINDOW_MS > wall_ms() { spent += units }
+        }
+    }
+    j.num("account_units_last_min", spent)
+    gt_tally(mut j, t, now)
+    gt_write(mut db, account, "pull.wait", j)
+}
+
+/// A check that was left to the background pull, and why.
+fn gt_deferred(mut db: sqlite.Db, account: str, command: str) needs { sqlite.SqliteSys, std.sys.Time } {
+    let j = GtLine {}
+    j.word("command", command)
+    j.word("why", "inventory still listing: left to the paced background pull")
+    gt_write(mut db, account, "check.deferred", j)
+}
+
+/// A quota wait shorter than this is not logged.
+const GT_WAIT_LOG_MS: u64 = 2_000

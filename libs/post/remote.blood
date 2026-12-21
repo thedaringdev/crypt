@@ -507,6 +507,14 @@ pub fn copy_cid(mut db: sqlite.Db, account: str, key: str) -> Option<i64> needs 
     find_int(mut db, "SELECT cid FROM copies WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])?
 }
 
+/// Whether the account's copy under `key` was already listed in the reset its stream is in the
+/// middle of: a copy read after the listing's baseline, so history replay from that baseline
+/// covers any later change and it needs no read again. False outside a reset.
+pub fn copy_listed(mut db: sqlite.Db, account: str, key: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM copies c JOIN streams s ON s.account = c.account AND s.place = c.place
+        WHERE c.account = ?1 AND c.key = ?2 AND s.resetting = 1 AND c.epoch >= s.epoch", [.Text(account.clone()), .Text(key.clone())])?
+}
+
 /// Records a copy of message `rid` and answers its `cid`. `place` is its stream ("" for Gmail),
 /// `epoch` that stream's current epoch, `seen` its IMAP UID (0 for Gmail) with the flags the
 /// provider says, `labels` the place keys a Gmail copy carries. The caller has checked that
