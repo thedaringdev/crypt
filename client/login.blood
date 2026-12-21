@@ -26,6 +26,15 @@ pub struct SignIn {
     retry: bool = false
     page_limit: u64 = 0
     item_limit: u64 = 0
+    /// Gmail: the backfill the person chose as they added the account (UTC ms, 0 open on that
+    /// side). Stored before the first pull (transfer.blood `prepare_pull`); never changed later.
+    backfill_after_ms: u64 = 0
+    backfill_before_ms: u64 = 0
+    /// Gmail: messages listed a page (0: 100), and whether the pull ends after the first page
+    /// that has mail in it. Adding an account reads one small page and leaves the rest to the
+    /// paced background pull (pull_step.blood), so the add never spends a minute's quota.
+    page_size: u32 = 0
+    stop_after_mail: bool = false
     background: bool = false
     send: bool
     write: bool

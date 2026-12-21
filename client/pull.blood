@@ -232,6 +232,32 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
     received(key, 0, m.thread, move m.raw, (m.internal_ms ?? 0).to_i64(), unread, starred, m.labels)
 }
 
+/// The account's chosen backfill as the inventory listing's query, and whether it bounds the
+/// mailbox at all. Seconds round outward, so a bound never leaves out a message it names.
+fn google_backfill(mut db: sqlite.Db, account: str) -> (str, bool)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let b = post.backfill_bound(mut db, account)?
+    let before_s: u64 = if b.before_ms == 0 { 0 } else { (b.before_ms + 999) / 1000 }
+    let bound = provider.GmailBackfill { after_s: b.after_ms / 1000, before_s, since_s: b.since_ms / 1000 }
+    (provider.gmail_backfill_query(bound), b.bounded())
+}
+
+/// Under a bound the inventory holds only the mail inside it, so a history event about a
+/// message this store never had (a label changed on old mail) is not fetched: that message
+/// is outside the bound. New mail always comes as an addition (`Present`).
+fn google_outside(bounded: bool, known: bool) -> bool { bounded && !known }
+
+/// `google_item`, with a failure written to the sync log (sync_trace.blood) before it goes on.
+fn google_fetch(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, key: str, known: bool, mut size: u64, run: GtRun)
+    -> post.SyncItem needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { provider.ProviderError } {
+    try { google_item(mut link, login.secret, key, known, mut size)? } catch {
+        e => {
+            gt_fail(mut db, login.account, run, e, link.tally())
+            fail e
+        }
+    }
+}
+
 fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
@@ -252,17 +278,29 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
         pull_items(mut db, batch, mut result)?
         return
     }
+    let (query, bounded) = google_backfill(mut db, login.account)?
+    let mode = if login.window_ticket != 0 { "connect" } else if login.background { "background" } else { "foreground" }
+    let run = gt_run(mode, cursor)
+    gt_start(mut db, login.account, run, bounded)
     let restarted = false
+    let per_page: u32 = if login.page_size != 0 { login.page_size } else { 100 }
     loop {
-        let page = try { link.pull(login.secret, cursor, 100)? } catch {
+        run.page += 1
+        run.stage = gt_stage(cursor)
+        let page = try { link.pull(login.secret, cursor, per_page, query)? } catch {
             provider.ProviderError.InvalidCheckpoint => {
+                gt_fail(mut db, login.account, run, provider.ProviderError.InvalidCheckpoint, link.tally())
                 if login.head_only || restarted || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
                 restarted = true
                 cursor = ""
                 continue
             }
-            _ => ?
+            e => {
+                gt_fail(mut db, login.account, run, e, link.tally())
+                fail e
+            }
         }
+        let changes = page.changes.len()
         let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
         let size: u64 = 0
         if cursor == "" { revisit.clear() }
@@ -275,13 +313,20 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
             }
             let item: post.SyncItem = match change {
                 .Removed(key) => .Removed(key.clone())
-                .Present { key, .. } | .Touched(key) => {
+                .Present { key, .. } => {
                     let known = post.copy_cid(mut db, login.account, key)? is .Some(_)
-                    google_item(mut link, login.secret, key, known, mut size)?
+                    if known && post.copy_listed(mut db, login.account, key)? { post.SyncItem.Present(key.clone()) }
+                    else { google_fetch(mut db, mut link, login, key, known, mut size, run)? }
+                }
+                .Touched(key) => {
+                    let known = post.copy_cid(mut db, login.account, key)? is .Some(_)
+                    if google_outside(bounded, known) { continue }
+                    google_fetch(mut db, mut link, login, key, known, mut size, run)?
                 }
                 .Placements { key, places, unread, starred } => {
                     if post.copy_cid(mut db, login.account, key)? is .None {
-                        google_item(mut link, login.secret, key, false, mut size)?
+                        if google_outside(bounded, false) { continue }
+                        google_fetch(mut db, mut link, login, key, false, mut size, run)?
                     } else { post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred } }
                 }
                 _ => fail provider.ProviderError.Protocol
@@ -291,16 +336,28 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
         }
         if page.end is .Complete(_) {
             for key in revisit {
-                let item = google_item(mut link, login.secret, key, false, mut size)?
+                let item = google_fetch(mut db, mut link, login, key, false, mut size, run)?
                 batch.items.push(move item)
                 pull_chunk(mut db, mut batch, mut result, mut size)?
             }
         }
+        let more = page.end is .More(_)
         batch.end = pull_end(page.end)
         pull_items(mut db, batch, mut result)?
-        let .More(next) = page.end else { break }
+        gt_page(mut db, login.account, run, changes, more, result, link.tally())
+        let .More(next) = page.end else {
+            gt_end(mut db, login.account, run, "complete", result, link.tally())
+            break
+        }
         if next == "" || next == cursor { fail provider.ProviderError.InvalidCheckpoint }
-        if login.page_limit != 0 && result.pages >= login.page_limit { break }
+        if login.stop_after_mail && changes > 0 {
+            gt_end(mut db, login.account, run, "first page", result, link.tally())
+            break
+        }
+        if login.page_limit != 0 && result.pages >= login.page_limit {
+            gt_end(mut db, login.account, run, "limit", result, link.tally())
+            break
+        }
         cursor = next.clone()
     }
 }

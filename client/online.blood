@@ -114,6 +114,18 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         login.page_limit = 1
         login.head_only = !login.retry
     }
+    // While a Gmail account's inventory is still being listed, a check never drains it here:
+    // that pull is unpaced and spends the minute's quota in seconds. The paced background pull
+    // (pull_step.blood) carries the listing; a check only clears its backoff (autosync.blood).
+    if login.kind == "gmail" && login.page_limit == 0 && !login.retry && (name == "CheckNow" || name == "Sync" || name == "CheckNew") &&
+        // Also when the account hasn't synced lately (the app was closed): the history since
+        // can name hundreds of messages, which an unpaced check reads in seconds.
+        !post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place='' AND checkpoint<>'' AND resetting=0 AND coalesce(synced_ms,0)+?2>=?3",
+            [.Text(account.clone()), .UInt(CHECK_FRESH_MS), .UInt(wall_ms())])? {
+        gt_deferred(mut db, account, name)
+        if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
+        return sync_delta(Transfer {}, name == "CheckNew")
+    }
     let report = transfer_mail(mut db, login, true)?
     if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
     if name == "RetryUnreadable" {
@@ -317,3 +329,7 @@ fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str
         _ => "{\"err\":\"Offline\"}"
     }
 }
+
+/// A Gmail check runs in the foreground only when the account synced within this long; else
+/// the paced background pull catches it up (`gt_deferred`).
+const CHECK_FRESH_MS: u64 = 600_000

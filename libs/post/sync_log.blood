@@ -1,0 +1,52 @@
+/// A bounded diagnostic log of provider syncs: what each page and each failure cost and said, so
+/// a stalled first sync can be explained after the fact. Rows hold only counts, timings, quota
+/// estimates, statuses and allowlisted reason symbols (provider.ProviderFailure), never a
+/// message ID, page token, address, subject or a server's own words. Kept beside the mail schema
+/// (`init_sync_log` is idempotent and does not bump `SCHEMA_VERSION`); the newest 2,000 rows stay.
+namespace post
+
+const SL_KEEP: i64 = 2000
+
+pub fn init_sync_log(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS sync_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at_ms INTEGER NOT NULL,
+        account TEXT NOT NULL,
+        event TEXT NOT NULL,
+        detail TEXT NOT NULL CHECK (json_valid(detail))
+    )")?
+}
+
+/// Appends one row (`detail` a JSON object) and drops the oldest past the bound. Logging never
+/// fails a sync: the caller ignores the error. Runs in the caller's transaction, if any.
+pub fn sync_log_add(mut db: sqlite.Db, account: str, event: str, detail: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO sync_log (at_ms, account, event, detail) VALUES (?1, ?2, ?3, ?4)",
+        [.UInt(now_ms), .Text(account.clone()), .Text(event.clone()), .Text(detail.clone())])?
+    exec(mut db, "DELETE FROM sync_log WHERE id <= (SELECT max(id) FROM sync_log) - ?1", [.Int(SL_KEEP)])?
+}
+
+/// `Command::SyncLog { account, limit }` (both optional; limit 1..=2000, default 200): the newest
+/// rows first, as `{"SyncLog":[{"at_ms","account","event","detail"}]}`.
+pub fn sl_list(mut db: sqlite.Db, args: std.json.Value, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = if is_null(args) { "" } else { opt_text(args, "account")? ?? "" }
+    let limit: i64 = if is_null(args) { 200 } else { opt_int(args, "limit")? ?? 200 }
+    if limit < 1 || limit > SL_KEEP { fail invalid() }
+    let st = db.prepare("SELECT at_ms, account, event, detail FROM sync_log
+        WHERE (?1 = '' OR account = ?1) ORDER BY id DESC LIMIT ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Int(limit)])?
+    out.obj()
+    out.key("SyncLog")
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_uint("at_ms", st.u64(0)?)
+        out.field_text("account", st.text(1)?)
+        out.field_text("event", st.text(2)?)
+        out.field_raw("detail", st.text(3)?)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}

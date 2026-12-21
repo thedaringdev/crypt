@@ -11,6 +11,7 @@ pub linear struct GmailLink {
     server: MailServer
     wire: WireLimits
     conn: Option<u64> = .None
+    tally: GmailTally = GmailTally {}
 }
 
 /// Check the trusted HTTPS base URL (normally `GMAIL_API`). The first call opens the stream.
@@ -20,6 +21,38 @@ pub fn gmail_open(api: str, wire: WireLimits) -> GmailLink fails { ProviderError
     if !(u.scheme is .Https) { fail .Protocol }
     let .Some(host) = wire_host(u.host) else { fail .Protocol }
     GmailLink { api: api.clone(), server: MailServer { host, port: u.port }, wire }
+}
+
+/// What the link has spent so far, and the units of the last minute (`now_ns` monotonic).
+pub fn GmailLink.tally(l: GmailLink) -> GmailTally { l.tally.clone() }
+
+pub fn GmailTally.last_minute(t: GmailTally, now_ns: u64) -> u64 {
+    let total: u64 = 0
+    for (at, units) in t.recent {
+        if at + 60_000_000_000 >= now_ns { total += units }
+    }
+    total
+}
+
+fn gmaild_count(mut t: GmailTally, call: GmailCall, now_ns: u64) {
+    if t.opened_ns == 0 { t.opened_ns = now_ns }
+    let units = call.units()
+    t.calls += 1
+    t.units += units
+    match call {
+        .Raw(_) => t.raw += 1,
+        .Minimal(_) | .Metadata(_) => t.reads += 1,
+        .List { .. } => t.lists += 1,
+        .History { .. } => t.histories += 1,
+        _ => t.other += 1,
+    }
+    let i: u64 = 0
+    while i < t.recent.len() {
+        if t.recent[i].0 + 60_000_000_000 < now_ns { let _ = t.recent.remove(i) ?? (0u64, 0u64) } else { i += 1 }
+    }
+    t.recent.push((now_ns, units))
+    t.last_call = call.name()
+    t.last_status = 0
 }
 
 /// Release a retained connection at a session boundary.
@@ -119,6 +152,7 @@ fn gmaild_exchange(mut l: GmailLink, token: str, call: GmailCall, cap: u64, by: 
         },
     }
     let writing: bool = call.is_write()
+    gmaild_count(mut l.tally, call, std.sys.Clock.now())
     if writing { l.disconnect() }
     loop {
         // Take the connection out of the link. Only a clean final frame can put it back,
@@ -150,6 +184,8 @@ fn gmaild_exchange(mut l: GmailLink, token: str, call: GmailCall, cap: u64, by: 
         }
         if reader.can_keep_alive() { l.conn = .Some(conn) } else { MailWire.close(conn) }
         let http.Reply { status, headers, body, .. } = move reply
+        l.tally.last_status = status
+        l.tally.bytes += body.len()
         break http.FetchReply { status, headers, body, final_url: r.req.url.clone() }
     }
 }
@@ -171,9 +207,10 @@ pub fn GmailLink.labels(mut l: GmailLink, token: str) -> Vec<GmailLabel> needs {
 }
 
 /// Read one page, starting with `""` or resuming from a cursor or durable checkpoint.
-pub fn GmailLink.pull(mut l: GmailLink, token: str, progress: str, page_size: u32) -> ChangePage needs { MailWire, std.sys.Clock } fails { ProviderError } {
+/// `query` (`gmail_backfill_query`) bounds the inventory listing; "" lists everything.
+pub fn GmailLink.pull(mut l: GmailLink, token: str, progress: str, page_size: u32, query: str) -> ChangePage needs { MailWire, std.sys.Clock } fails { ProviderError } {
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
-    let call: GmailCall = gmail_pull_call(progress, page_size)?
+    let call: GmailCall = gmail_pull_call(progress, page_size, query)?
     let reply: http.FetchReply = gmaild_exchange(mut l, token, call, 0, by)?
     gmail_pull_page(progress, reply)?
 }

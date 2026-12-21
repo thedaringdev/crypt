@@ -1,0 +1,133 @@
+/// How far back a Gmail account's inventory reaches: the person's choice when the account is
+/// added ("the last 6 months") or later (`Command::SetBackfill`). Kept beside the mail schema
+/// (`init_backfill` is idempotent and does not bump `SCHEMA_VERSION`). No row is the whole
+/// mailbox. The bound limits only the inventory listing: new mail always arrives by history.
+namespace post
+
+/// A bound in UTC ms; 0 is open on that side. `since_ms` is when it was chosen.
+@derive(Clone, Copy, Eq)
+pub struct Backfill {
+    after_ms: u64 = 0
+    before_ms: u64 = 0
+    since_ms: u64 = 0
+}
+
+/// Whether the bound leaves out any of the mailbox.
+pub fn Backfill.bounded(b: Backfill) -> bool { b.after_ms != 0 || b.before_ms != 0 }
+
+/// Create the `backfill` table when absent.
+pub fn init_backfill(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS backfill (
+        account TEXT PRIMARY KEY REFERENCES remotes(account) ON DELETE CASCADE,
+        after_ms INTEGER NOT NULL CHECK (after_ms >= 0),
+        before_ms INTEGER NOT NULL CHECK (before_ms >= 0),
+        since_ms INTEGER NOT NULL CHECK (since_ms >= 0)
+    ) WITHOUT ROWID")?
+}
+
+// Neither end may be in the future, and a range must be one. 2^53 keeps every bound a JSON
+// number any client reads exactly.
+priv fn bf_valid(after_ms: u64, before_ms: u64, now_ms: u64) -> bool {
+    let most: u64 = 9_007_199_254_740_991
+    if after_ms > most || before_ms > most { return false }
+    if after_ms != 0 && after_ms >= now_ms { return false }
+    if before_ms != 0 && after_ms >= before_ms { return false }
+    true
+}
+
+priv fn bf_read(mut db: sqlite.Db, account: str) -> Backfill needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT after_ms, before_ms, since_ms FROM backfill WHERE account = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { return Backfill {} }
+    Backfill { after_ms: st.u64(0)?, before_ms: st.u64(1)?, since_ms: st.u64(2)? }
+}
+
+// Writes the bound in the caller's transaction. Answers whether it changed.
+priv fn bf_write(mut db: sqlite.Db, account: str, after_ms: u64, before_ms: u64, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if remote_gate(mut db, account)? != RemoteKind.Gmail { fail invalid() }
+    if !bf_valid(after_ms, before_ms, now_ms) { fail invalid() }
+    let old: Backfill = bf_read(mut db, account)?
+    if old.after_ms == after_ms && old.before_ms == before_ms { return false }
+    if after_ms == 0 && before_ms == 0 {
+        exec(mut db, "DELETE FROM backfill WHERE account = ?1", [.Text(account.clone())])?
+    } else {
+        exec(mut db, "INSERT INTO backfill (account, after_ms, before_ms, since_ms) VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT (account) DO UPDATE SET after_ms = excluded.after_ms, before_ms = excluded.before_ms,
+                since_ms = excluded.since_ms",
+            [.Text(account.clone()), .UInt(after_ms), .UInt(before_ms), .UInt(now_ms)])?
+    }
+    true
+}
+
+/// The account's bound: the whole mailbox when none was chosen.
+pub fn backfill_bound(mut db: sqlite.Db, account: str) -> Backfill needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let b: Backfill = try { bf_read(mut db, account)? } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    b
+}
+
+/// The bound chosen as a Gmail account is added, before its first pull. A stream that has
+/// begun keeps the bound it has: only `SetBackfill` changes that, and restarts the listing.
+pub fn backfill_first(mut db: sqlite.Db, account: str, after_ms: u64, before_ms: u64, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    try {
+        let begun: bool = has_row(mut db, "SELECT 1 FROM streams WHERE account = ?1 AND place = '' AND (checkpoint <> '' OR cursor <> '')",
+            [.Text(account.clone())])?
+        if !begun && bf_write(mut db, account, after_ms, before_ms, now_ms)? { let _ = bump(mut db)? }
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+}
+
+/// `Command::SetBackfill { account, after_ms, before_ms }` (null or absent: open on that side;
+/// both open: the whole mailbox). A changed bound forgets the stream's progress, so the next
+/// pull lists the account again from a fresh baseline: mail outside the bound goes from this
+/// device when that listing completes, mail newly inside it downloads, and what is kept is
+/// only read again for its labels. Mail on the server is never touched. Answers "Configured",
+/// or "NoChange" for the bound in force.
+pub fn bf_set_backfill(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let after: i64 = opt_int(args, "after_ms")? ?? 0
+    let before: i64 = opt_int(args, "before_ms")? ?? 0
+    if after < 0 || before < 0 { fail invalid() }
+    if !bf_write(mut db, account, after.to_u64(), before.to_u64(), now_ms)? {
+        out.text("NoChange")
+        return
+    }
+    exec(mut db, "UPDATE streams SET checkpoint = '', cursor = '' WHERE account = ?1 AND place = ''", [.Text(account.clone())])?
+    let _ = bump(mut db)?
+    out.text("Configured")
+}
+
+/// The account's bound as `Directory` gives it: null for the whole mailbox.
+pub fn bf_directory(mut db: sqlite.Db, account: str, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let b: Backfill = bf_read(mut db, account)?
+    if !b.bounded() {
+        out.field_null("backfill")
+        return
+    }
+    out.key("backfill")
+    out.obj()
+    if b.after_ms != 0 { out.field_uint("after_ms", b.after_ms) } else { out.field_null("after_ms") }
+    if b.before_ms != 0 { out.field_uint("before_ms", b.before_ms) } else { out.field_null("before_ms") }
+    out.field_uint("since_ms", b.since_ms)
+    out.end_obj()
+}

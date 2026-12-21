@@ -587,6 +587,8 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
             can_file: word(rights, "mark") != "Refused" || wire_flag(rights, "remote_writes"),
             can_make_label: !(field(rights, "can_make_label") is .Bool { value: false }),
             google: word(info, "kind") == "google", skipped: wire_num(a, "unreadable_count"),
+            backfill_after_ms: wire_num(field(a, "backfill"), "after_ms"),
+            backfill_before_ms: wire_num(field(a, "backfill"), "before_ms"),
             trouble: if word(field(a, "trouble"), "reason") == "keychainWouldAsk" { "Keychain" } else { word(field(a, "trouble"), "kind") },
             imap: word(info, "kind") == "imap", owner: word(info, "owner"), imap_folders: imap_folders(a),
             id, name: word(info, "name"), address: word(info, "address"),

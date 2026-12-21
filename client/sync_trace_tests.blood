@@ -1,0 +1,15 @@
+namespace crypt
+
+test "a quota refusal is logged as its allowlisted facts and the spend before it" {
+    let j = GtLine {}
+    gt_head(mut j, GtRun { mode: "connect", stage: "list", page: 2, started_ns: 1_000_000 }, 3_000_000)
+    gt_error(mut j, provider.ProviderError.Provider(provider.ProviderFailure {
+        kind: .RateLimited, status: .Some(403), reason: "rateLimitExceeded", retry_after: .Some(30) }))
+    let t = provider.GmailTally { calls: 101, units: 6_006, raw: 100, lists: 1, last_call: "messages.get", last_status: 403, opened_ns: 1_000_000 }
+    gt_tally(mut j, t, 3_000_000)
+    let line = j.done()
+    assert line.starts_with("{\"mode\":\"connect\",\"stage\":\"list\",\"page\":2,\"elapsed_ms\":2,\"error\":\"Provider\",\"kind\":\"RateLimited\",\"status\":403,\"reason\":\"rateLimitExceeded\",\"retry_after_s\":30,")
+    assert line.contains("\"units\":6006") && line.contains("\"raw\":100") && line.contains("\"last_call\":\"messages.get\"")
+    assert line.ends_with("\"link_ms\":2}")
+    assert gt_stage("") == "profile" && gt_stage("list:1:tok") == "list" && gt_stage("123") == "history"
+}

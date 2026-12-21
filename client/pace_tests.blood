@@ -1,0 +1,47 @@
+namespace crypt
+
+test "background Gmail reads wait for room in the quota's minute and second" {
+    let sched = AutoSync {}
+    let a = "gmail:a"
+    assert pace_wait_ms(sched, a, 1_000, 60) == 0
+    // Three full reads fit in a second (180 of 200 units); a fourth waits for the first to age.
+    pace_spend(mut sched, a, 1_000, 60)
+    pace_spend(mut sched, a, 1_100, 60)
+    pace_spend(mut sched, a, 1_200, 60)
+    assert pace_wait_ms(sched, a, 1_300, 60) == 700
+    assert pace_wait_ms(sched, a, 2_000, 60) == 0
+    // A minute holds 5,400: past it the next read waits for the oldest to leave the window.
+    let b = "gmail:b"
+    for i in 0u64..90u64 { pace_spend(mut sched, b, 10_000 + i * 400, 60) }
+    assert pace_wait_ms(sched, b, 46_000, 60) == 24_000
+    assert pace_wait_ms(sched, b, 70_000, 60) == 0
+    // What adding the account spent counts too.
+    let c = "gmail:c"
+    pace_spend(mut sched, c, 5_000, 5_400)
+    assert pace_wait_ms(sched, c, 6_000, 20) == 59_000
+    // Another account's spend is its own.
+    assert pace_wait_ms(sched, "gmail:d", 6_000, 60) == 0
+}
+
+test "a paused history pull resumes where it stopped; a listing page starts over" {
+    let sched = AutoSync {}
+    let a = "gmail:a"
+    assert resume_at(mut sched, a, "40050263", 234) == 0
+    resume_mark(mut sched, a, GtRun { cursor: "40050263" }, 32)
+    assert resume_at(mut sched, a, "40050263", 234) == 32
+    // The page grew at its end: still 32. It shrank: never past its end.
+    assert resume_at(mut sched, a, "40050263", 300) == 32
+    assert resume_at(mut sched, a, "40050263", 10) == 10
+    // Another cursor, or a listing page, starts at its beginning.
+    assert resume_at(mut sched, a, "40050999", 234) == 0
+    resume_mark(mut sched, a, GtRun { cursor: "list:1:abc" }, 32)
+    assert resume_at(mut sched, a, "list:1:abc", 100) == 0
+    // New mail read ahead of the page doesn't count toward where the page resumes.
+    resume_mark(mut sched, a, GtRun { cursor: "40050263", ahead: 5 }, 37)
+    assert resume_at(mut sched, a, "40050263", 234) == 32
+    resume_clear(mut sched, a)
+    assert resume_at(mut sched, a, "40050263", 234) == 0
+    // Each account resumes on its own.
+    resume_mark(mut sched, a, GtRun { cursor: "7" }, 4)
+    assert resume_at(mut sched, "gmail:b", "7", 10) == 0
+}

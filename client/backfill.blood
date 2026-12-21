@@ -1,0 +1,249 @@
+/// How far back a Gmail account syncs: all of its mail, the last year, 6 or 3 months,
+/// or a range the person types. Chosen as the account is added (google_form.blood) and changed
+/// later from Settings or the command menu (`PaletteMode.Backfill`), which asks the service
+/// for `SetBackfill` (libs/post/backfill.blood). New mail always arrives; only the first,
+/// oldest-reaching download is bounded. Pure but for the menu and its reducer.
+namespace crypt
+
+priv const BKF_HOW: str = "Type a date or a range, like March 2024 or Jan 2024 to Jun 2024."
+priv const BKF_UNKNOWN: str = "That isn’t a date range Crypt understands."
+priv const BKF_FUTURE: str = "Choose a date in the past."
+
+/// What Add account offers, in the order it shows them.
+@derive(Copy, Eq)
+pub enum BackfillChoice { All, Year, Half, Quarter, Custom }
+
+/// A bound as it is asked for (UTC ms; 0 is open on that side), and how it is said.
+@derive(Clone)
+pub struct BackfillPick {
+    after_ms: u64 = 0
+    before_ms: u64 = 0
+    label: str = ""
+}
+
+/// What typed words are as a range.
+@derive(Clone)
+pub enum BackfillRead {
+    Pick { pick: BackfillPick }
+    /// No range yet, and may still become one as more is typed.
+    Partial
+    /// Nothing this reads as a range; `why` says what is wrong.
+    Unknown { why: str }
+}
+
+/// The local midnight that starts the same day `months` calendar months before now (the 31st
+/// of a month that is shorter is its last day).
+pub fn bkf_months_back(now_ms: u64, offset_s: i64, months: u64) -> u64 {
+    let c = txt_civil(txt_clamp_now_ms(now_ms), offset_s)
+    let total = c.year * 12 + c.month.to_i64() - 1 - months.to_i64()
+    let year = txt_div_euclid(total, 12)
+    let month = (total - year * 12 + 1).to_u64()
+    let day = std.num.min<u64>(c.day, wn_days_in_month(year, month))
+    let ms = (wn_days_from_civil(year, month, day) * 86400 - wn_clamp_zone_s(offset_s)) * 1000
+    if ms <= 0 { 0 } else { ms.to_u64() }
+}
+
+/// A preset's bound, as of `now_ms`.
+pub fn bkf_preset(choice: BackfillChoice, now_ms: u64, offset_s: i64) -> BackfillPick {
+    match choice {
+        .Year => BackfillPick { after_ms: bkf_months_back(now_ms, offset_s, 12), label: "Last year" }
+        .Half => BackfillPick { after_ms: bkf_months_back(now_ms, offset_s, 6), label: "Last 6 months" }
+        .Quarter => BackfillPick { after_ms: bkf_months_back(now_ms, offset_s, 3), label: "Last 3 months" }
+        .All | .Custom => BackfillPick { label: "All mail" }
+    }
+}
+
+priv fn bkf_day(ms: u64, offset_s: i64) -> str {
+    let c = txt_civil(txt_clamp_now_ms(ms), offset_s)
+    "${c.day} ${txt_month_short(c.month)} ${c.year}"
+}
+
+/// A bound as the middle of a sentence says it: "since 21 Jun 2025", "from 1 Jan 2024 to 30
+/// Jun 2024", "up to 31 Dec 2019", "all mail".
+pub fn bkf_phrase(after_ms: u64, before_ms: u64, offset_s: i64) -> str {
+    let said = bkf_lower(bkf_label(after_ms, before_ms, offset_s))
+    if after_ms != 0 && before_ms != 0 { "from ${said}" } else { said }
+}
+
+/// How a bound is said: "All mail", "Since 21 Jun 2025", "1 Jan 2024 to 30 Jun 2024".
+pub fn bkf_label(after_ms: u64, before_ms: u64, offset_s: i64) -> str {
+    if after_ms == 0 && before_ms == 0 { return "All mail" }
+    // `before_ms` is the midnight that ends the range: its last day is the one before.
+    let last = if before_ms > 0 { bkf_day(before_ms - 1, offset_s) } else { "" }
+    if before_ms == 0 { return "Since ${bkf_day(after_ms, offset_s)}" }
+    if after_ms == 0 { return "Up to ${last}" }
+    "${bkf_day(after_ms, offset_s)} to ${last}"
+}
+
+// Where `needle` first stands in `hay`, by bytes.
+priv fn bkf_find(hay: str, needle: str) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || hay.len() < n { return .None }
+    for i in 0..hay.len() - n + 1 {
+        let same = true
+        for j in 0..n {
+            if hay.byte(i + j) != needle.byte(j) { same = false; break }
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+// The two dates of a range, split at its first "to", dash or ".."; None for one date.
+priv fn bkf_split(lower: str) -> Option<(str, str)> {
+    let marks: [str; 6] = [" to ", " until ", " – ", " — ", " - ", ".."]
+    for i in 0u64..6u64 {
+        if bkf_find(lower, marks[i]) is .Some(at) {
+            let end = at + marks[i].len()
+            return .Some((std.text.trim(lower[0..at]), std.text.trim(lower[end..lower.len()])))
+        }
+    }
+    for i in 0u64..2u64 {
+        let dash: [str; 2] = ["–", "—"]
+        if bkf_find(lower, dash[i]) is .Some(at) {
+            let end = at + dash[i].len()
+            return .Some((std.text.trim(lower[0..at]), std.text.trim(lower[end..lower.len()])))
+        }
+    }
+    .None
+}
+
+/// What `typed` is as a range of local days, as of `now_ms`: one date is everything since its
+/// first day; two are from the first's first day through the second's last. An end that is
+/// not over yet leaves the range open.
+pub fn bkf_read(typed: str, now_ms: u64, offset_s: i64) -> BackfillRead {
+    let lower = std.text.ascii_lower_str(std.text.trim(typed))
+    if lower.len() == 0 { return .Partial }
+    let now = txt_clamp_now_ms(now_ms)
+    // "2024 to": the range's end is still to be typed.
+    let trails: [str; 6] = [" to", " until", " -", "–", "—", ".."]
+    for i in 0u64..6u64 {
+        if lower.ends_with(trails[i]) {
+            let head = std.text.trim(lower[0..lower.len() - trails[i].len()])
+            return if date_jump_read(head, offset_s) is .Unknown { .Unknown { why: BKF_UNKNOWN } } else { .Partial }
+        }
+    }
+    if bkf_split(lower) is .None {
+        return match date_jump_read(lower, offset_s) {
+            .Span { span } => {
+                if span.from_ms >= now { return .Unknown { why: BKF_FUTURE } }
+                let after = if span.from_ms <= 0 { 0u64 } else { span.from_ms.to_u64() }
+                .Pick { pick: BackfillPick { after_ms: after, label: "Since ${span.label}" } }
+            }
+            .Partial => .Partial
+            .Unknown => .Unknown { why: BKF_UNKNOWN }
+        }
+    }
+    let .Some((first, last)) = bkf_split(lower) else { return .Unknown { why: BKF_UNKNOWN } }
+    let start = match date_jump_read(first, offset_s) {
+        .Span { span } => span.clone()
+        .Partial => return .Partial
+        .Unknown => return .Unknown { why: BKF_UNKNOWN }
+    }
+    if last.len() == 0 { return .Partial }
+    let end = match date_jump_read(last, offset_s) {
+        .Span { span } => span.clone()
+        .Partial => return .Partial
+        .Unknown => return .Unknown { why: BKF_UNKNOWN }
+    }
+    if start.from_ms >= now { return .Unknown { why: BKF_FUTURE } }
+    if end.before_ms <= start.from_ms { return .Unknown { why: "The range ends before it starts." } }
+    let after = if start.from_ms <= 0 { 0u64 } else { start.from_ms.to_u64() }
+    if end.before_ms >= now {
+        return .Pick { pick: BackfillPick { after_ms: after, label: "Since ${start.label}" } }
+    }
+    .Pick { pick: BackfillPick { after_ms: after, before_ms: end.before_ms.to_u64(), label: "${start.label} to ${end.label}" } }
+}
+
+// The command menu.
+
+priv fn bkf_account(s: Shell) -> Option<Account> {
+    for a in s.dir.accounts {
+        if a.id == s.extra.backfill && a.google { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Rows of the command menu: one for each Gmail account (palette.blood `pal_commands`).
+pub fn backfill_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    for a in s.dir.accounts {
+        if !a.google { continue }
+        let label = if a.name != "" { a.name.clone() } else { a.address.clone() }
+        let now = bkf_label(a.backfill_after_ms, a.backfill_before_ms, s.clock.offset_s)
+        pal_offer(mut table, mut hits, query, "Change how far back mail syncs…", "${label} · ${now}", "",
+            "sync period range history backfill months older download keep since ${a.name} ${a.address}",
+            Act.Extra { act: .BackfillAsk { account: a.id.clone() } })
+    }
+}
+
+/// The menu's title and its field's hint.
+pub fn backfill_title(s: Shell) -> str {
+    let .Some(a) = bkf_account(s) else { return "How far back to sync" }
+    let label = if a.name != "" { a.name.clone() } else { a.address.clone() }
+    "How far back to sync ${first_words(label, 40)}"
+}
+
+pub fn backfill_hint() -> str { "Type a date or a range" }
+
+/// The menu's rows: the presets, and the range what is typed reads as.
+pub fn backfill_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let .Some(a) = bkf_account(s) else { return }
+    let off = s.clock.offset_s
+    let now = s.clock.now_ms
+    if bkf_read(query, now, off) is .Pick { pick } {
+        hits.push(PalHit { score: 0, at: table.len() })
+        table.push(PaletteItem { title: "Sync ${bkf_lower(pick.label)}", detail: bkf_label(pick.after_ms, pick.before_ms, off), keys: "↩",
+            act: Act.Extra { act: .BackfillSet { account: a.id.clone(), after_ms: pick.after_ms, before_ms: pick.before_ms, label: pick.label.clone() } } })
+    }
+    let current = !(a.backfill_after_ms != 0 || a.backfill_before_ms != 0)
+    let choices: [BackfillChoice; 4] = [.All, .Year, .Half, .Quarter]
+    for i in 0u64..4u64 {
+        let pick = bkf_preset(choices[i], now, off)
+        let detail = if choices[i] == BackfillChoice.All {
+            if current { "Current setting" } else { "Every message in the mailbox" }
+        } else { bkf_label(pick.after_ms, 0, off) }
+        pal_offer(mut table, mut hits, query, pick.label, detail, "", "all everything months recent",
+            Act.Extra { act: .BackfillSet { account: a.id.clone(), after_ms: pick.after_ms, before_ms: 0, label: pick.label.clone() } })
+    }
+}
+
+/// The menu's one quiet line while it has no row: how a range is typed, or what is wrong.
+pub fn backfill_empty(s: Shell) -> str {
+    if bkf_read(s.palette.query.value, s.clock.now_ms, s.clock.offset_s) is .Unknown { why } { return why.clone() }
+    BKF_HOW
+}
+
+/// Opens the menu for one Gmail account.
+pub fn backfill_ask(mut s: Shell, account: str) {
+    if s.draft.open || account == "" { return }
+    s.extra.backfill = account.clone()
+    if bkf_account(s) is .None { s.extra.backfill = ""; return }
+    s.prefs_open = false
+    s.folders_open = false
+    red_palette(mut s, .Backfill)
+}
+
+// "Last 6 months" as the middle of a sentence says it.
+pub fn bkf_lower(label: str) -> str {
+    if label.len() == 0 { return "" }
+    let head = std.text.ascii_lower_str(label[0..1].clone())
+    let tail = label[1..label.len()].clone()
+    "${head}${tail}"
+}
+
+/// The service's answer to `SetBackfill`.
+pub fn backfill_answer(mut s: Shell, account: str, after_ms: u64, before_ms: u64, label: str, tag: str) -> bool {
+    let name = first_words(te_account_label(s, account), 32)
+    if tag == "NoChange" {
+        s.say("${name} already syncs ${bkf_lower(label)}.", .Quiet, "", .Nothing, 4000)
+        return true
+    }
+    if tag != "Configured" { return false }
+    request(mut s, .Directory)
+    request(mut s, .CheckMail)
+    let words = if after_ms == 0 && before_ms == 0 { "${name} now syncs all mail. Older mail is downloading." }
+        else { "${name} now syncs ${bkf_lower(label)}. Older mail is removed from this Mac but stays in Gmail." }
+    s.say(words, .Quiet, "", .Nothing, 7000)
+    true
+}

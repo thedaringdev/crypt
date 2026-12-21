@@ -1,0 +1,14 @@
+#!/bin/sh
+# Print Crypt's Gmail sync log (libs/post/sync_log.blood), newest last.
+# Usage: scripts/sync-log [LIMIT] [PROFILE_DIR]
+# Rows hold counts, timings, quota-unit estimates, statuses and reason symbols only.
+set -eu
+limit=${1:-50}
+profile=${2:-"$HOME/Library/Application Support/ly.anoma.inbox/profile"}
+db="$profile/mail.sqlite3"
+[ -f "$db" ] || { echo "No mailbox at $db" >&2; exit 1; }
+case "$limit" in *[!0-9]*|'') echo 'LIMIT must be a number' >&2; exit 2 ;; esac
+sqlite3 -readonly "$db" "
+SELECT strftime('%H:%M:%S', at_ms / 1000, 'unixepoch', 'localtime') || '  ' ||
+       substr(account, 1, 14) || '  ' || printf('%-11s', event) || '  ' || detail
+FROM (SELECT * FROM sync_log ORDER BY id DESC LIMIT $limit) ORDER BY id;"

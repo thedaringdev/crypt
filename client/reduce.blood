@@ -1378,6 +1378,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .SignOut { account } => changes_open(mut s, account, true)
         .ChooseChanges { ask } => changes_choose(mut s, ask)
         .GoogleMode => { if !s.setup.microsoft.active { google_mode(mut s) } }
+        .GoogleRange { choice } => google_range(mut s, choice)
         .MicrosoftMode => microsoft_mode(mut s)
         .MicrosoftEdit { change } => microsoft_edit(mut s, change)
         .SetupOpen => setup_open(mut s)
